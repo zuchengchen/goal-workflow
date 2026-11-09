@@ -1,13 +1,13 @@
 ---
 name: goal-workflow
-description: Turn a rough task into an executable Codex Goal mode prompt through adaptive brainstorming, optional bounded subagent planning, and a one-question-at-a-time discovery interview, with one confirmation to save and start or a save-only choice. Use when the user invokes `$goal-workflow`, asks to define or refine a durable Codex goal, or wants explicit scope, verification, risk, and subagent settings before Goal mode starts.
+description: Turn a rough task into an executable Codex Goal mode prompt through adaptive brainstorming, maximum available subagent parallelism by default, and a one-question-at-a-time discovery interview, with one confirmation to save and start or a save-only choice. Use when the user invokes `$goal-workflow`, asks to define or refine a durable Codex goal, or wants explicit scope, verification, risk, and subagent settings before Goal mode starts.
 ---
 
 # Goal Workflow
 
 ## Purpose
 
-Turn rough intent into a concrete Goal mode prompt, decide whether bounded parallel subagents are useful, and ask once whether to save and start it or only save it. After approval, save the exact prompt under the target project's `.codex/goals/` directory and verify it before activating or handing off the goal when launch was authorized.
+Turn rough intent into a concrete Goal mode prompt, plan to use as many subagents as the runtime and independent work allow, and ask once whether to save and start it or only save it. Subagents default to the parent's model and reasoning effort. After approval, save the exact prompt under the target project's `.codex/goals/` directory and verify it before activating or handing off the goal when launch was authorized.
 
 Keep this workflow self-contained. Do not invoke or trigger `$define-goal`, even when that skill is installed. Apply the quality standard in this file directly.
 
@@ -25,7 +25,7 @@ This is a planning workflow until the goal becomes active. Do not implement the 
 - Never copy secret values, credentials, or private tokens into the draft or saved goal file; refer to their names or retrieval mechanism instead.
 - Verification must not pass on absent, stale, incomplete, unreadable, or indeterminate evidence, or fail on a known benign collision in the target format.
 - Do not mark a goal complete without the evidence required by its saved prompt.
-- During `discovering` (the investigating phase), resolve subagent capability and policy before the coverage summary. Ask separately whether parallel subagents are needed, which currently available model to use, and which currently available reasoning depth to use when they are enabled. Do not launch a subagent before successful save, exact readback, and confirmed Goal activation.
+- During `discovering` (the investigating phase), resolve subagent capability and policy before the coverage summary. Default to `enabled: true`, `parallelism: max_available`, `model: inherit`, and `reasoning_effort: inherit`. Do not ask configuration questions merely to confirm these defaults. Honor an explicit opt-out, lower concurrency cap, or supported override. Do not launch a subagent before successful save, exact readback, and confirmed Goal activation.
 - Never claim parallel execution unless a callable dispatch and join/status operation exists. Pass a model or reasoning override only when the user selected it and the callable operation accepts it; `inherit` means omit that override.
 - Keep the parent Goal as the sole owner of shared files, shared state, Goal status, integration, and final verification. Subagents may only handle bounded work with disjoint ownership and must return a compact result or isolated artifact.
 
@@ -94,14 +94,13 @@ For narrow work, record the assumed direction and why a comparison is unnecessar
 
 Subagent planning is part of `discovering`/investigating and must finish before the final coverage summary and draft. It is a policy decision, not execution:
 
-1. Inspect the current callable tool schema for subagent dispatch, join/status, cancellation, model overrides, and reasoning-depth overrides. Do not infer support from a UI label or from a model name mentioned in documentation.
-2. Decide whether the goal contains at least two independent, bounded work units with disjoint ownership. Serial work, shared-file editing, or a single indivisible task does not benefit from parallel workers.
-3. Ask one concise question in the user's language: whether to enable parallel subagents for this goal. Offer numbered choices, recommend enabling only when the inspection found independent work, and record an explicit `no` when the user declines.
-4. If the user enables them, ask a separate question for the subagent model. Show only model identifiers accepted by the current callable schema, plus `inherit` when supported. Never invent an unavailable model or silently substitute a different one.
-5. Ask a separate question for reasoning depth. Show only values accepted by the current callable schema (for example `low`, `medium`, `high`, or `xhigh` when exposed), plus `inherit` when supported. Never silently substitute a different depth.
-6. If dispatch or either override is unavailable, explain the limitation and record the affected setting as `not supported`; do not promise parallel execution. If the user-selected setting cannot be passed exactly, stop and ask whether to disable subagents or revise the selection.
+1. Inspect the callable dispatch and join/status operations, their inheritance and context-mode semantics, and the runtime concurrency limit and current occupancy. Also inspect cancellation and override support when relevant. Use tool schemas and exposed runtime guidance or status; do not infer support from a UI label or model name.
+2. Default to enabled subagents with `parallelism: max_available`. Identify as many useful independent tasks as possible with explicit inputs, outputs, and disjoint ownership. Set concurrency to the minimum of ready independent tasks and available worker slots, additionally bounded by any user-specified cap. When a limit includes the parent or other agents, subtract all occupied slots; when it already reports free worker slots, do not subtract them again. Do not impose an arbitrary fixed cap or a two-task minimum. Keep work that cannot be delegated independently in the parent; do not create duplicate or empty tasks to fill slots.
+3. Default both `model` and `reasoning_effort` to `inherit`: omit both overrides and use the context mode documented to inherit the parent's settings. Missing override parameters do not prevent inheritance. Do not substitute a named model or reasoning level, or force an isolated context that changes inherited settings.
+4. Apply explicit user choices before defaults, including `enabled: false`, a lower `max_agents`, or an accepted model or reasoning override. Ask only for a requested customization that remains unresolved, or when the user explicitly asks to be interviewed about these settings; ask model and reasoning questions separately when both need answers. Never ask model or reasoning questions after an explicit opt-out. If a requested override cannot be passed exactly, explain the limitation and ask whether to revise it or disable subagents.
+5. If dispatch, join/status, or the required inheritance is unavailable, record the limitation as `not supported` and propose `enabled: false` with serial execution in the draft, unless an explicit user constraint requires stopping. The default fallback is `serial_if_unavailable`; child failures still require investigation and cannot count as completion. If capacity is unknown, record `unknown`, use runtime capacity feedback during dispatch, and stop adding workers on a capacity response until a slot becomes available. Never invent a numeric limit or repeatedly retry a full runtime.
 
-Record the result in the coverage map as `Answered`, `Defaulted`, `Skipped`, or `Not applicable` with the reason. The saved prompt must include `enabled`, the exact selected model or `inherit`, the exact selected reasoning value or `inherit`, the discovered dispatch/join capability, and the permitted fallback. Do not ask model or reasoning questions when the user has explicitly disabled subagents.
+Record built-in defaults as `Defaulted` in the coverage summary and show them in the complete draft; the existing save/start decision accepts them without a separate configuration approval. Record explicit choices as `Answered`. Save `enabled`, `parallelism`, `model`, `reasoning_effort`, the discovered dispatch/join and inheritance capability, observed capacity with its accounting, and the permitted fallback. Include `max_agents` only when the user specified a cap. Capacity observations are snapshots; execution must recheck available slots.
 
 ### Discovery
 
@@ -121,12 +120,12 @@ Maintain a coverage map containing every area below:
 - Risks, assumptions, external dependencies, and stop conditions
 - Goal file location and safe filename
 - Explicitly requested goal-tool options, including a token budget when present
-- Subagent need, runtime capability, model, reasoning depth, bounded parallelism, and fallback behavior
+- Subagent defaults or explicit choices, runtime capability and capacity, inherited or selected model and reasoning depth, maximum available parallelism, and fallback behavior
 
 Assign each area one status:
 
 - `Answered`: established by the user or reliable inspected evidence.
-- `Defaulted`: a proposed default that the user explicitly accepted.
+- `Defaulted`: a proposed default that the user explicitly accepted. Built-in subagent defaults may be recorded here before acceptance when disclosed for review; the save/start decision accepts them in that exact draft.
 - `Skipped`: the user explicitly chose not to resolve it.
 - `Not applicable`: evidence shows it does not apply; include a short reason.
 - `Unresolved`: it still lacks a reliable answer. This is a valid temporary status.
@@ -225,7 +224,7 @@ Follow the saved goal file at `<absolute-path>`; complete the task only when all
 
 ### Subagent Options
 
-<include the investigated capability and, when applicable, `enabled: true|false`, the exact `model` or `inherit`, the exact `reasoning_effort` or `inherit`, and the allowed fallback. Do not include unsupported overrides>
+<default to `enabled: true`, `parallelism: max_available`, `model: inherit`, `reasoning_effort: inherit`, and `fallback: serial_if_unavailable`; record dispatch/join and inheritance capability, observed capacity and slot accounting (or `unknown`), and reasons for any capability fallback. Preserve explicit opt-outs or supported overrides; include `max_agents` only for a user-specified cap. These are saved policy fields, not extra dispatch arguments>
 
 ## Completion Rule
 
@@ -290,11 +289,11 @@ At completion, report the absolute goal file path, material changes, verificatio
 
 When the saved `Subagent Options` says `enabled: true`:
 
-- Keep one parent Goal as the controller. Before each dispatch, derive a bounded batch of independent tasks with explicit inputs, outputs, ownership, and a completion signal. Do not fan out one worker per file or page without a reason, and do not dispatch when fewer than two useful independent tasks remain.
-- Call only the exposed dispatch operation (for example, `spawn_agent`) and pass the saved model and reasoning values only when the operation's schema accepts them. Omit an `inherit` override so the runtime can inherit the parent capability. Use an isolated context when the runtime supports it.
-- Start eligible siblings concurrently, retain every returned handle, and use the exposed join/status operation to collect every result. The parent must not proceed as if the batch finished while any handle is still pending.
+- Keep one parent Goal as the controller. Before dispatch, derive independent tasks with explicit inputs, outputs, ownership, and a completion signal. Recheck capacity and fill all available worker slots up to the number of ready tasks and any explicit user cap; account for the parent and other occupied slots under the runtime's counting rules. A single useful task may use one worker. Do not invent redundant work or edit shared state to increase worker count.
+- Call only the exposed dispatch operation (for example, `spawn_agent`). Omit both model and reasoning overrides for the default `inherit` settings, and use the context mode that preserves inheritance. Pass an explicit saved override only when the schema accepts it, including any context-mode requirements. Do not send saved policy fields such as `parallelism` as unsupported tool arguments.
+- Start eligible siblings concurrently and retain every returned handle. Collect completed results through exposed join/status operations, then reuse a worker or release its slot using supported operations and dispatch the next ready task without waiting for unrelated siblings. Do not assume completion frees a slot or cancel unrelated agents to make room. Every dispatched handle and task result must be accounted for before integration or final verification; pending, failed, missing, or stale results cannot count as a completed batch.
 - Subagents must not edit shared source, shared manifests, the active goal file, or Goal status. The parent validates returned artifacts, merges them at one integration point, runs the required verification, and decides completion.
-- If dispatch, join, the selected model, or the selected reasoning value fails at runtime, record the exact failure. Continue serially only when the saved fallback explicitly permits it; otherwise stop and ask instead of silently changing the approved plan.
+- A capacity response means wait for or reuse capacity, not change model or reasoning settings. For other dispatch/join failures or unavailable inherited or selected settings, record the exact failure. Continue serially only when the saved fallback permits that condition; otherwise stop and ask instead of silently changing the approved plan. Investigate failed children and preserve their unfinished work.
 
 #### Waiting For Agents
 

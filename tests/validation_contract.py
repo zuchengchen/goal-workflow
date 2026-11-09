@@ -186,6 +186,23 @@ class CombinedApprovalTests(unittest.TestCase):
                 self.assertTrue(any(error in message for message in checks.errors), checks.errors)
 
 
+class SubagentRuntimeFixtureTests(unittest.TestCase):
+    def test_invalid_capability_types_and_slot_accounting_are_rejected(self) -> None:
+        for field, value in (
+            ("dispatch", "true"), ("total_slots", True), ("occupied_slots", 0),
+            ("occupied_slots", 5), ("ready_tasks", -1), ("unknown_field", 1),
+        ):
+            with self.subTest(field=field, value=value), tempfile.TemporaryDirectory() as temporary:
+                document = json.loads((ROOT / "tests" / "evals.json").read_text(encoding="utf-8"))
+                case = next(case for case in document["cases"] if case["id"] == "subagent-default-max")
+                case["setup"]["subagent_runtime"][field] = value
+                path = Path(temporary) / "evals.json"
+                path.write_text(json.dumps(document), encoding="utf-8")
+                checks = VALIDATOR.Checks()
+                VALIDATOR.validate_evals(path, checks)
+                self.assertTrue(any("subagent_runtime" in error for error in checks.errors), checks.errors)
+
+
 class RepositoryHygieneTests(unittest.TestCase):
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory(prefix="goal-workflow-validation-")

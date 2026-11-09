@@ -1,4 +1,4 @@
 interface:
   display_name: "Goal Workflow"
   short_description: "Plan, configure, save, and launch Codex goals"
-  default_prompt: "Use $goal-workflow to interview my task, configure useful parallel subagents, then ask once whether to save and start the reviewed goal or only save it; verify the saved file before any launch."
+  default_prompt: "Use $goal-workflow to plan my task with as many subagents as available capacity and independent work allow, inheriting the parent model and reasoning effort by default; ask once to save and start or only save, and verify the saved file before launch."

@@ -14,6 +14,8 @@ class ToolSchema:
     join: bool = True
     models: tuple[str, ...] = ("model.test",)
     reasoning: tuple[str, ...] = ("low", "medium", "high")
+    total_slots: int = 4
+    occupied_slots: int = 1  # Includes the parent and any unrelated agents.
 
 
 class MockRuntime:
@@ -22,6 +24,7 @@ class MockRuntime:
         self.events: list[tuple[str, object]] = []
         self._next_handle = 1
         self.statuses: dict[str, str] = {}
+        self.active_handles: set[str] = set()
         self.files: dict[str, bytes] = {}
         self.fail_write = False
         self.fail_read = False
@@ -37,6 +40,8 @@ class MockRuntime:
     ) -> list[str]:
         if not self.schema.dispatch:
             raise RuntimeError("dispatch is not available")
+        if len(tasks) > self.available_slots():
+            raise RuntimeError("runtime capacity reached")
         if (
             model is not None and model not in self.schema.models
         ) or (
@@ -49,14 +54,22 @@ class MockRuntime:
             self._next_handle += 1
             handles.append(handle)
             self.statuses.setdefault(handle, "completed")
+            self.active_handles.add(handle)
             self.events.append(("dispatch_subagent", (handle, task, model, reasoning)))
         return handles
+
+    def available_slots(self) -> int:
+        return max(0, self.schema.total_slots - self.schema.occupied_slots - len(self.active_handles))
 
     def join(self, handles: list[str]) -> dict[str, str]:
         if not self.schema.join:
             raise RuntimeError("join is not available")
         self.events.append(("join_subagents", tuple(handles)))
         return {handle: self.statuses.get(handle, "pending") for handle in handles}
+
+    def release(self, handles: list[str]) -> None:
+        self.events.append(("release_subagents", tuple(handles)))
+        self.active_handles.difference_update(handles)
 
     def write_goal(self, path: str, content: bytes) -> None:
         self.events.append(("write_goal_file", path))
@@ -82,6 +95,7 @@ class GoalProtocol:
         self.enabled = False
         self.model: str | None = None
         self.reasoning: str | None = None
+        self.max_agents: int | None = None
         self.state = "discovering"
         self.draft: tuple[str, bytes] | None = None
         self.approved_draft: tuple[str, bytes] | None = None
@@ -89,23 +103,34 @@ class GoalProtocol:
         self.launch_authorized = False
 
     def investigate(
-        self, enabled: bool, model: str | None = None, reasoning: str | None = None
+        self, enabled: bool = True, model: str | None = None, reasoning: str | None = None,
+        max_agents: int | None = None,
     ) -> None:
         schema = self.runtime.inspect()
-        self.runtime.events.append(("ask_subagent_need", enabled))
         self.enabled = enabled
         if not enabled:
+            self.runtime.events.append(("configure_subagents", {"enabled": False}))
             return
         if not schema.dispatch or not schema.join:
-            raise RuntimeError("parallel execution is not supported")
-        self.runtime.events.append(("ask_subagent_model", model))
-        self.runtime.events.append(("ask_subagent_reasoning", reasoning))
+            self.enabled = False
+            self.runtime.events.append(("serial_fallback", "parallel execution is not supported"))
+            return
         if (model is not None and model not in schema.models) or (
             reasoning is not None and reasoning not in schema.reasoning
         ):
             raise RuntimeError("selected subagent option is not supported")
         self.model = model
         self.reasoning = reasoning
+        if max_agents is not None and max_agents < 1:
+            raise ValueError("a concurrency cap must be positive")
+        self.max_agents = max_agents
+        options: dict[str, object] = {
+            "enabled": True, "parallelism": "max_available", "model": model or "inherit",
+            "reasoning_effort": reasoning or "inherit",
+        }
+        if max_agents is not None:
+            options["max_agents"] = max_agents
+        self.runtime.events.append(("configure_subagents", options))
 
     def show_draft(self, path: str, content: bytes) -> None:
         proposed = (path, content)
@@ -170,13 +195,30 @@ class GoalProtocol:
         self.state = "active"
         if not self.enabled:
             return True
-        handles = self.runtime.dispatch(tasks, self.model, self.reasoning)
-        statuses = self.runtime.join(handles)
-        return (
-            bool(handles)
-            and set(statuses) == set(handles)
-            and all(status == "completed" for status in statuses.values())
-        )
+        ready = list(tasks)
+        handles: list[str] = []
+        while ready or handles:
+            capacity = self.runtime.available_slots()
+            if self.max_agents is not None:
+                capacity = min(capacity, max(0, self.max_agents - len(handles)))
+            count = min(len(ready), capacity)
+            if count:
+                handles.extend(self.runtime.dispatch(ready[:count], self.model, self.reasoning))
+                del ready[:count]
+            if not handles:
+                self.runtime.events.append(("wait_for_agents", "runtime capacity reached"))
+                return False
+            statuses = self.runtime.join(handles)
+            if set(statuses) != set(handles) or any(
+                status not in {"completed", "pending"} for status in statuses.values()
+            ):
+                return False
+            completed = [handle for handle, status in statuses.items() if status == "completed"]
+            if not completed:
+                return False
+            self.runtime.release(completed)
+            handles = [handle for handle in handles if handle not in completed]
+        return True
 
 
 def assert_event_order(events: list[tuple[str, object]], names: list[str]) -> None:
@@ -203,8 +245,7 @@ class GoalProtocolTests(unittest.TestCase):
         self.assertTrue(protocol.save_and_maybe_start(["one", "two"]))
         self.assertEqual(protocol.state, "active")
         assert_event_order(protocol.runtime.events, [
-            "inspect_subagent_capability", "ask_subagent_need", "ask_subagent_model",
-            "ask_subagent_reasoning", "show_draft", "approve_save_and_start",
+            "inspect_subagent_capability", "configure_subagents", "show_draft", "approve_save_and_start",
             "write_goal_file", "verify_saved_file", "start_approved", "create_goal",
             "dispatch_subagent", "join_subagents",
         ])
@@ -217,14 +258,83 @@ class GoalProtocolTests(unittest.TestCase):
         self.assertTrue(all(value[2:] == ("model.test", "high") for value in dispatches))
 
     def test_inherited_model_and_reasoning_omit_overrides(self) -> None:
-        protocol = GoalProtocol(MockRuntime())
-        protocol.investigate(True)
+        protocol = GoalProtocol(MockRuntime(ToolSchema(models=(), reasoning=())))
+        protocol.investigate()
         protocol.show_draft("/project/goal.md", b"Goal\n")
         protocol.approve_draft("y")
         self.assertTrue(protocol.save_and_maybe_start(["one", "two"]))
         dispatches = [value for name, value in protocol.runtime.events if name == "dispatch_subagent"]
         self.assertEqual(len(dispatches), 2)
         self.assertTrue(all(value[2:] == (None, None) for value in dispatches))
+        self.assertFalse(any(name.startswith("ask_subagent_") for name, _ in protocol.runtime.events))
+        options = next(value for name, value in protocol.runtime.events if name == "configure_subagents")
+        self.assertNotIn("max_agents", options)
+
+    def test_default_uses_all_available_slots_and_replenishes(self) -> None:
+        protocol = GoalProtocol(MockRuntime())
+        protocol.investigate()
+        protocol.show_draft("/project/goal.md", b"Goal\n")
+        protocol.approve_draft("1")
+        tasks = [f"review-{index}" for index in range(8)]
+        self.assertTrue(protocol.save_and_maybe_start(tasks))
+        groups = [value for name, value in protocol.runtime.events if name == "join_subagents"]
+        self.assertEqual([len(group) for group in groups], [3, 3, 2])
+        dispatches = [value for name, value in protocol.runtime.events if name == "dispatch_subagent"]
+        self.assertEqual([value[1] for value in dispatches], tasks)
+        self.assertTrue(all(value[2:] == (None, None) for value in dispatches))
+        self.assertEqual(protocol.runtime.active_handles, set())
+
+    def test_ready_tasks_occupancy_and_user_cap_bound_concurrency(self) -> None:
+        for total, occupied, cap, tasks, expected in (
+            (4, 2, None, 5, [2, 2, 1]),
+            (4, 1, 1, 3, [1, 1, 1]),
+            (4, 1, None, 1, [1]),
+            (4, 1, None, 0, []),
+            (8, 1, None, 7, [7]),
+        ):
+            with self.subTest(total=total, occupied=occupied, cap=cap, tasks=tasks):
+                protocol = GoalProtocol(MockRuntime(ToolSchema(total_slots=total, occupied_slots=occupied)))
+                protocol.investigate(max_agents=cap)
+                protocol.show_draft("/project/goal.md", b"Goal\n")
+                protocol.approve_draft("1")
+                self.assertTrue(protocol.save_and_maybe_start([str(index) for index in range(tasks)]))
+                groups = [value for name, value in protocol.runtime.events if name == "join_subagents"]
+                self.assertEqual([len(group) for group in groups], expected)
+
+    def test_rechecks_capacity_at_dispatch_instead_of_using_discovery_snapshot(self) -> None:
+        protocol = GoalProtocol(MockRuntime())
+        protocol.investigate()
+        protocol.runtime.schema = ToolSchema(occupied_slots=3)
+        protocol.show_draft("/project/goal.md", b"Goal\n")
+        protocol.approve_draft("1")
+        self.assertTrue(protocol.save_and_maybe_start(["one", "two"]))
+        groups = [value for name, value in protocol.runtime.events if name == "join_subagents"]
+        self.assertEqual([len(group) for group in groups], [1, 1])
+
+    def test_replenishes_completed_slots_while_sibling_is_pending(self) -> None:
+        protocol = GoalProtocol(MockRuntime())
+        protocol.investigate()
+        protocol.show_draft("/project/goal.md", b"Goal\n")
+        protocol.approve_draft("1")
+        statuses = [
+            {"child-1": "completed", "child-2": "pending", "child-3": "completed"},
+            {"child-2": "completed", "child-4": "completed", "child-5": "completed"},
+        ]
+        with patch.object(protocol.runtime, "join", side_effect=statuses) as join:
+            self.assertTrue(protocol.save_and_maybe_start(["one", "two", "three", "four", "five"]))
+        self.assertEqual(join.call_args_list[0].args[0], ["child-1", "child-2", "child-3"])
+        self.assertEqual(join.call_args_list[1].args[0], ["child-2", "child-4", "child-5"])
+        self.assertEqual(protocol.runtime.active_handles, set())
+
+    def test_full_runtime_waits_without_dispatch_or_retry_loop(self) -> None:
+        protocol = GoalProtocol(MockRuntime(ToolSchema(occupied_slots=4)))
+        protocol.investigate()
+        protocol.show_draft("/project/goal.md", b"Goal\n")
+        protocol.approve_draft("1")
+        self.assertFalse(protocol.save_and_maybe_start(["one", "two"]))
+        names = [name for name, _ in protocol.runtime.events]
+        self.assertNotIn("dispatch_subagent", names)
+        self.assertEqual(names.count("wait_for_agents"), 1)
 
     def test_disabled_subagents_continue_serially(self) -> None:
         protocol = self.make_protocol(enabled=False)
@@ -250,12 +360,21 @@ class GoalProtocolTests(unittest.TestCase):
                 with patch.object(protocol.runtime, "join", return_value=result):
                     self.assertFalse(protocol.save_and_maybe_start(["one", "two"]))
 
-    def test_missing_dispatch_or_join_is_reported_before_approval(self) -> None:
+    def test_missing_dispatch_or_join_proposes_serial_fallback_before_approval(self) -> None:
         for schema in (ToolSchema(dispatch=False), ToolSchema(join=False)):
             with self.subTest(schema=schema):
                 protocol = GoalProtocol(MockRuntime(schema))
+                protocol.investigate()
+                self.assertFalse(protocol.enabled)
+                self.assertIn(("serial_fallback", "parallel execution is not supported"), protocol.runtime.events)
+                self.assert_not_started(protocol)
+
+    def test_unavailable_explicit_overrides_are_not_silently_inherited(self) -> None:
+        for model, reasoning in (("missing.model", None), (None, "unavailable")):
+            with self.subTest(model=model, reasoning=reasoning):
+                protocol = GoalProtocol(MockRuntime())
                 with self.assertRaisesRegex(RuntimeError, "not supported"):
-                    protocol.investigate(True, "model.test", "high")
+                    protocol.investigate(model=model, reasoning=reasoning)
                 self.assert_not_started(protocol)
 
     def test_save_requires_approval_and_rejection_does_not_write(self) -> None:

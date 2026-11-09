@@ -447,14 +447,38 @@ def validate_workflow(body: str, path: Path, checks: Checks) -> None:
     require_pattern(
         checks,
         normalized,
-        r"ask (?:one|a single).{0,120}(?:whether|if).{0,120}parallel subagents",
-        f"{path} must ask whether parallel subagents are needed before drafting",
+        r"default to `enabled: true`, `parallelism: max_available`, `model: inherit`, and `reasoning_effort: inherit`",
+        f"{path} must default to maximum available subagents with inherited settings",
     )
     require_pattern(
         checks,
         normalized,
-        r"separate question.{0,160}subagent model.{0,220}separate question.{0,160}reasoning",
-        f"{path} must ask for subagent model and reasoning depth separately",
+        r"do not ask configuration questions merely to confirm these defaults",
+        f"{path} must not require separate questions to accept subagent defaults",
+    )
+    require_pattern(
+        checks,
+        normalized,
+        r"honor an explicit opt-out, lower concurrency cap, or supported override",
+        f"{path} must preserve explicit subagent choices over defaults",
+    )
+    require_pattern(
+        checks,
+        normalized,
+        r"minimum of ready independent tasks and available worker slots.{0,100}user-specified cap",
+        f"{path} must bound maximum parallelism by ready work, capacity, and user caps",
+    )
+    require_pattern(
+        checks,
+        normalized,
+        r"limit includes the parent or other agents.{0,100}subtract all occupied slots",
+        f"{path} must account for parent and other occupied runtime slots",
+    )
+    require_pattern(
+        checks,
+        normalized,
+        r"omit both overrides.{0,120}context mode.{0,120}inherit the parent's settings",
+        f"{path} must omit default overrides and preserve parent inheritance",
     )
     require_pattern(
         checks,
@@ -570,6 +594,31 @@ def validate_eval_case(
     if not isinstance(setup, dict):
         checks.errors.append(f"{label}.setup must be an object")
     else:
+        if "subagent_runtime" in setup:
+            setup_keys.add("subagent_runtime")
+            runtime = setup["subagent_runtime"]
+            runtime_label = f"{label}.setup.subagent_runtime"
+            if not isinstance(runtime, dict):
+                checks.errors.append(f"{runtime_label} must be an object")
+            else:
+                flags = {"dispatch", "join", "inherits_parent", "model_overrides", "reasoning_overrides"}
+                counts = {"total_slots", "occupied_slots", "ready_tasks"}
+                require_exact_keys(runtime, flags | counts, runtime_label, checks)
+                for key in flags:
+                    checks.require(
+                        isinstance(runtime.get(key), bool),
+                        f"{runtime_label}.{key} must be a boolean",
+                    )
+                for key in counts:
+                    value = runtime.get(key)
+                    checks.require(
+                        isinstance(value, int) and not isinstance(value, bool)
+                        and value >= (1 if key in {"total_slots", "occupied_slots"} else 0),
+                        f"{runtime_label}.{key} must be an integer with valid slot or task accounting",
+                    )
+                total, occupied = runtime.get("total_slots"), runtime.get("occupied_slots")
+                if isinstance(total, int) and isinstance(occupied, int):
+                    checks.require(occupied <= total, f"{runtime_label} cannot occupy more than total slots")
         require_exact_keys(setup, setup_keys, f"{label}.setup", checks)
         checks.require(
             setup.get("requested_depth") in {"auto", "fast", "standard", "exhaustive"},

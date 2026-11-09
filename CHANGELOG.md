@@ -8,12 +8,12 @@
 
 - Goal 保存与启动合并为一次确认：展示完整草案和绝对路径后，可选“保存并启动”或“仅保存”；前者在保存和读回校验成功后直接启动，后者保留文件供以后使用。失败不启动，内容或路径变化使原授权失效。
 - Goal 中的自动验证现在必须定义可靠的判定语义：优先使用生产工具退出码或结构化报告，证明预期工作确实执行，并只接受可追溯到当前输入和目标的完整证据。
-- Goal 启动前的 investigating 阶段现在会询问是否启用 bounded parallel subagent，并在启用时分别记录运行时支持的模型和 reasoning depth；执行协议要求父 Goal 统一管理共享状态、合并和最终验证。
+- Subagent 默认启用并尽量用满独立任务和运行时允许的并发容量，计入父代理与其他代理占用并持续补充就绪任务；模型与推理强度默认继承父代理，不再逐项询问。保留显式关闭、降低并发上限或覆盖设置的入口；父 Goal 统一管理共享状态、合并和最终验证。
 - 安装和更新文档统一使用仓库根 URL；更新唯一用户级安装目录时不保留备份，并明确禁止同时注册多个 `goal-workflow` 副本。
 - 增加项目自带的 `scripts/update-installed-skill.py`，不修改 Codex 的系统 `skill-installer`，即可从仓库根 URL 或已有 checkout 校验并更新唯一用户级 skill；可选清理已确认的重复副本。
 - 项目更新器改为纯 Python 文件操作，并增加 Linux、macOS、Windows 三平台 smoke 测试；Windows 原生环境不再要求 Bash。
 - 更新器不再执行 source checkout 中的 validator，改为自包含校验 canonical bundle；同时增加跨平台卸载器、并发锁、中断恢复、默认重复副本清理、完整 SHA 模式和受限重试下载。
-- 增加 mock subagent runtime contract 测试与真实 Codex forward-test 清单，覆盖模型/reasoning 传递、并行 dispatch/join、失败 child 和 disabled fallback。
+- 增加 mock subagent runtime contract 测试与真实 Codex forward-test 清单，覆盖默认最大并发、容量占用、模型/reasoning 继承和覆盖、并行 dispatch/join、失败 child 和 disabled fallback。
 
 ### Fixed
 

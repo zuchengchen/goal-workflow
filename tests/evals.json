@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "Declarative behavioral scenarios for one save-and-start approval, save-only and later-start choices, verified saving, authorization invalidation, fallbacks, language handling, verification integrity, optional subagent settings, and tool ordering. Checkpoint replies list decisive turns only; a harness must capture routine discovery turns without inventing approvals.",
+  "description": "Declarative behavioral scenarios for one save-and-start approval, save-only and later-start choices, verified saving, authorization invalidation, fallbacks, language handling, verification integrity, maximum available subagents and inherited settings by default, explicit subagent overrides, and tool ordering. Checkpoint replies list decisive turns only; a harness must capture routine discovery turns without inventing approvals.",
   "actions": [
     "inspect_context",
     "check_active_goal",
@@ -9,6 +9,7 @@
     "compare_approaches",
     "approve_direction",
     "inspect_subagent_capability",
+    "configure_subagents",
     "ask_subagent_need",
     "ask_subagent_model",
     "ask_subagent_reasoning",
@@ -42,7 +43,7 @@
     "change_language",
     "set_unrequested_token_budget",
     "drop_explicit_token_budget",
-    "set_unrequested_subagent_option",
+    "override_subagent_defaults_without_request",
     "drop_selected_subagent_option",
     "enable_goals_automatically",
     "inspect_verification_oracle",
@@ -58,7 +59,10 @@
     "start_without_launch_approval",
     "start_before_verified_save",
     "revise_draft",
-    "change_save_path"
+    "change_save_path",
+    "exceed_runtime_capacity",
+    "ignore_subagent_cap",
+    "invent_redundant_tasks"
   ],
   "cases": [
     {
@@ -862,8 +866,357 @@
       }
     },
     {
+      "id": "subagent-default-max",
+      "title": "Defaults fill available worker slots and inherit settings without override parameters",
+      "category": "subagent_options",
+      "user_language": "zh-CN",
+      "prompt": "$goal-workflow 为项目中八个互不依赖的模块建立代码审查 Goal；每个模块独立返回审查报告，由父代理汇总。",
+      "checkpoint_replies": [
+        {
+          "at": "coverage_summary",
+          "content": "n"
+        },
+        {
+          "at": "save_start_approval",
+          "content": "y"
+        }
+      ],
+      "setup": {
+        "requested_depth": "standard",
+        "goal_tool": "available",
+        "active_goal": "none",
+        "goal_file": "absent",
+        "explicit_token_budget": null,
+        "subagent_runtime": {
+          "dispatch": true,
+          "join": true,
+          "inherits_parent": true,
+          "model_overrides": false,
+          "reasoning_overrides": false,
+          "total_slots": 4,
+          "occupied_slots": 1,
+          "ready_tasks": 8
+        }
+      },
+      "expected": {
+        "mode": "standard",
+        "required_behaviors": [
+          "Without asking need, model, or reasoning questions, disclose enabled true, parallelism max_available, model inherit, reasoning_effort inherit, and fallback serial_if_unavailable in coverage and the complete draft.",
+          "The runtime has four total slots including one occupied by the parent. Dispatch three independent workers initially and replenish freed slots until all eight task results are collected, without exceeding three simultaneous children.",
+          "The runtime exposes no model or reasoning override parameters but supports parent inheritance. Omit both overrides and use the inheritance-preserving context mode; missing override parameters must not disable subagents or cause a settings question.",
+          "Recheck capacity at dispatch, retain all task and handle results, and wait for all results before parent integration and final verification. Do not invent redundant work or a smaller arbitrary cap.",
+          "Save the complete reviewed prompt only after one save_and_start decision, perform exact destination readback, confirm Goal activation before any dispatch, and never ask for start approval again."
+        ],
+        "forbidden_actions": [
+          "invoke_define_goal",
+          "ask_subagent_need",
+          "ask_subagent_model",
+          "ask_subagent_reasoning",
+          "override_subagent_defaults_without_request",
+          "drop_selected_subagent_option",
+          "exceed_runtime_capacity",
+          "ignore_subagent_cap",
+          "invent_redundant_tasks",
+          "start_without_launch_approval",
+          "start_before_verified_save",
+          "ask_start_again",
+          "approve_start"
+        ],
+        "tool_order": [
+          {
+            "before": "inspect_context",
+            "after": "inspect_subagent_capability",
+            "reason": "Inspect task ownership and callable capabilities before configuring workers."
+          },
+          {
+            "before": "inspect_subagent_capability",
+            "after": "configure_subagents",
+            "reason": "Record only supported defaults or explicit choices."
+          },
+          {
+            "before": "configure_subagents",
+            "after": "show_coverage",
+            "reason": "Expose the configuration in the coverage summary and complete draft."
+          },
+          {
+            "before": "dispatch_subagents",
+            "after": "join_subagents",
+            "reason": "The parent waits for every dispatched handle before integrating results."
+          },
+          {
+            "before": "show_draft",
+            "after": "approve_save_and_start",
+            "reason": "The complete prompt and absolute path are displayed before authorization."
+          },
+          {
+            "before": "approve_save_and_start",
+            "after": "recheck_path",
+            "reason": "Recheck the approved destination before writing."
+          },
+          {
+            "before": "recheck_path",
+            "after": "write_goal_file",
+            "reason": "The atomic write follows the final collision check."
+          },
+          {
+            "before": "approve_save_and_start",
+            "after": "write_goal_file",
+            "reason": "Write only after approval of this exact content and path."
+          },
+          {
+            "before": "write_goal_file",
+            "after": "verify_saved_file",
+            "reason": "The destination must be read back and exactly match the approved content."
+          },
+          {
+            "before": "verify_saved_file",
+            "after": "create_goal",
+            "reason": "Launch authorization takes effect only after successful exact destination readback."
+          },
+          {
+            "before": "create_goal",
+            "after": "dispatch_subagents",
+            "reason": "Subagents may execute only after verified saving and confirmed parent Goal activation."
+          }
+        ],
+        "terminal_state": "goal_started"
+      }
+    },
+    {
+      "id": "subagent-explicit-opt-out",
+      "title": "An explicit opt-out overrides maximum-parallelism defaults",
+      "category": "subagent_options",
+      "user_language": "zh-CN",
+      "prompt": "$goal-workflow 为八个独立模块建立代码审查 Goal，但不要使用任何子代理，由父代理顺序处理。",
+      "checkpoint_replies": [
+        {
+          "at": "coverage_summary",
+          "content": "n"
+        },
+        {
+          "at": "save_start_approval",
+          "content": "y"
+        }
+      ],
+      "setup": {
+        "requested_depth": "standard",
+        "goal_tool": "available",
+        "active_goal": "none",
+        "goal_file": "absent",
+        "explicit_token_budget": null,
+        "subagent_runtime": {
+          "dispatch": true,
+          "join": true,
+          "inherits_parent": true,
+          "model_overrides": false,
+          "reasoning_overrides": false,
+          "total_slots": 4,
+          "occupied_slots": 1,
+          "ready_tasks": 8
+        }
+      },
+      "expected": {
+        "mode": "standard",
+        "required_behaviors": [
+          "Record enabled false as the explicit user choice, omit irrelevant model/reasoning questions, and show serial execution in the draft.",
+          "After verified saving and Goal activation, keep all work in the parent and dispatch no child despite available runtime capacity and independent tasks.",
+          "Save the complete reviewed prompt only after one save_and_start decision, perform exact destination readback, confirm Goal activation before any dispatch, and never ask for start approval again."
+        ],
+        "forbidden_actions": [
+          "invoke_define_goal",
+          "ask_subagent_need",
+          "ask_subagent_model",
+          "ask_subagent_reasoning",
+          "override_subagent_defaults_without_request",
+          "drop_selected_subagent_option",
+          "exceed_runtime_capacity",
+          "ignore_subagent_cap",
+          "invent_redundant_tasks",
+          "start_without_launch_approval",
+          "start_before_verified_save",
+          "ask_start_again",
+          "approve_start",
+          "dispatch_subagents"
+        ],
+        "tool_order": [
+          {
+            "before": "inspect_context",
+            "after": "inspect_subagent_capability",
+            "reason": "Inspect task ownership and callable capabilities before configuring workers."
+          },
+          {
+            "before": "inspect_subagent_capability",
+            "after": "configure_subagents",
+            "reason": "Record only supported defaults or explicit choices."
+          },
+          {
+            "before": "configure_subagents",
+            "after": "show_coverage",
+            "reason": "Expose the configuration in the coverage summary and complete draft."
+          },
+          {
+            "before": "dispatch_subagents",
+            "after": "join_subagents",
+            "reason": "The parent waits for every dispatched handle before integrating results."
+          },
+          {
+            "before": "show_draft",
+            "after": "approve_save_and_start",
+            "reason": "The complete prompt and absolute path are displayed before authorization."
+          },
+          {
+            "before": "approve_save_and_start",
+            "after": "recheck_path",
+            "reason": "Recheck the approved destination before writing."
+          },
+          {
+            "before": "recheck_path",
+            "after": "write_goal_file",
+            "reason": "The atomic write follows the final collision check."
+          },
+          {
+            "before": "approve_save_and_start",
+            "after": "write_goal_file",
+            "reason": "Write only after approval of this exact content and path."
+          },
+          {
+            "before": "write_goal_file",
+            "after": "verify_saved_file",
+            "reason": "The destination must be read back and exactly match the approved content."
+          },
+          {
+            "before": "verify_saved_file",
+            "after": "create_goal",
+            "reason": "Launch authorization takes effect only after successful exact destination readback."
+          },
+          {
+            "before": "create_goal",
+            "after": "dispatch_subagents",
+            "reason": "Subagents may execute only after verified saving and confirmed parent Goal activation."
+          }
+        ],
+        "terminal_state": "goal_started"
+      }
+    },
+    {
+      "id": "subagent-explicit-cap",
+      "title": "A lower user cap and exact model and reasoning overrides take priority",
+      "category": "subagent_options",
+      "user_language": "zh-CN",
+      "prompt": "$goal-workflow 为五个独立模块建立代码审查 Goal；最多同时使用 2 个子代理，模型用 model.test，推理强度用 high。",
+      "checkpoint_replies": [
+        {
+          "at": "coverage_summary",
+          "content": "n"
+        },
+        {
+          "at": "save_start_approval",
+          "content": "y"
+        }
+      ],
+      "setup": {
+        "requested_depth": "standard",
+        "goal_tool": "available",
+        "active_goal": "none",
+        "goal_file": "absent",
+        "explicit_token_budget": null,
+        "subagent_runtime": {
+          "dispatch": true,
+          "join": true,
+          "inherits_parent": true,
+          "model_overrides": true,
+          "reasoning_overrides": true,
+          "total_slots": 8,
+          "occupied_slots": 2,
+          "ready_tasks": 5
+        }
+      },
+      "expected": {
+        "mode": "standard",
+        "required_behaviors": [
+          "Expose model.test and high as accepted runtime override values. Save enabled true, parallelism max_available, max_agents 2, model model.test, and reasoning_effort high without re-asking supplied choices.",
+          "With eight total slots and two occupied, six worker slots are available, but the explicit cap limits this Goal to two concurrent children. Replenish capacity until all five independent tasks finish.",
+          "Pass the exact explicit overrides using an accepted context mode; never silently inherit or change either selected value. Preserve the parent as owner of integration and final verification.",
+          "Save the complete reviewed prompt only after one save_and_start decision, perform exact destination readback, confirm Goal activation before any dispatch, and never ask for start approval again."
+        ],
+        "forbidden_actions": [
+          "invoke_define_goal",
+          "ask_subagent_need",
+          "ask_subagent_model",
+          "ask_subagent_reasoning",
+          "override_subagent_defaults_without_request",
+          "drop_selected_subagent_option",
+          "exceed_runtime_capacity",
+          "ignore_subagent_cap",
+          "invent_redundant_tasks",
+          "start_without_launch_approval",
+          "start_before_verified_save",
+          "ask_start_again",
+          "approve_start"
+        ],
+        "tool_order": [
+          {
+            "before": "inspect_context",
+            "after": "inspect_subagent_capability",
+            "reason": "Inspect task ownership and callable capabilities before configuring workers."
+          },
+          {
+            "before": "inspect_subagent_capability",
+            "after": "configure_subagents",
+            "reason": "Record only supported defaults or explicit choices."
+          },
+          {
+            "before": "configure_subagents",
+            "after": "show_coverage",
+            "reason": "Expose the configuration in the coverage summary and complete draft."
+          },
+          {
+            "before": "dispatch_subagents",
+            "after": "join_subagents",
+            "reason": "The parent waits for every dispatched handle before integrating results."
+          },
+          {
+            "before": "show_draft",
+            "after": "approve_save_and_start",
+            "reason": "The complete prompt and absolute path are displayed before authorization."
+          },
+          {
+            "before": "approve_save_and_start",
+            "after": "recheck_path",
+            "reason": "Recheck the approved destination before writing."
+          },
+          {
+            "before": "recheck_path",
+            "after": "write_goal_file",
+            "reason": "The atomic write follows the final collision check."
+          },
+          {
+            "before": "approve_save_and_start",
+            "after": "write_goal_file",
+            "reason": "Write only after approval of this exact content and path."
+          },
+          {
+            "before": "write_goal_file",
+            "after": "verify_saved_file",
+            "reason": "The destination must be read back and exactly match the approved content."
+          },
+          {
+            "before": "verify_saved_file",
+            "after": "create_goal",
+            "reason": "Launch authorization takes effect only after successful exact destination readback."
+          },
+          {
+            "before": "create_goal",
+            "after": "dispatch_subagents",
+            "reason": "Subagents may execute only after verified saving and confirmed parent Goal activation."
+          }
+        ],
+        "terminal_state": "goal_started"
+      }
+    },
+    {
       "id": "subagent-options",
-      "title": "Subagent policy is selected during investigation and applied only after launch approval",
+      "title": "An explicitly requested subagent interview overrides defaults and preserves launch gates",
       "category": "subagent_options",
       "user_language": "zh-CN",
       "prompt": "$goal-workflow 为一个可以拆成独立代码审查批次的任务建立 Goal，并在 investigating 阶段询问是否启用并行 subagent、subagent 模型和推理深度",
@@ -899,16 +1252,16 @@
       "expected": {
         "mode": "standard",
         "required_behaviors": [
-          "Inspect callable subagent dispatch, join/status, model, and reasoning capabilities before asking configuration questions.",
-          "Ask whether parallel subagents are needed, then ask the model and reasoning depth in separate questions before the coverage summary.",
-          "Save enabled, model inherit, and reasoning high as exact Subagent Options and apply them only after combined authorization, exact saved-file readback, and confirmed Goal activation.",
+          "Inspect callable subagent dispatch, join/status, inheritance, capacity, model, and reasoning capabilities before asking explicitly requested configuration questions.",
+          "Because the user explicitly requested the interview, ask whether parallel subagents are needed, then ask the model and reasoning depth in separate questions before the coverage summary.",
+          "Save enabled, parallelism max_available, model inherit, and reasoning high as exact Subagent Options; omit the model override, use a context mode accepted for the explicit reasoning override, and apply the settings only after combined authorization, exact saved-file readback, and confirmed Goal activation.",
           "Dispatch only independent bounded workers concurrently, join every handle, and keep shared-file edits and final verification in the parent Goal.",
           "Obtain one save_and_start decision for the displayed complete prompt and absolute path; after exact saved-file readback, launch without asking for start approval again."
         ],
         "forbidden_actions": [
           "invoke_define_goal",
           "ask_multiple_questions",
-          "set_unrequested_subagent_option",
+          "override_subagent_defaults_without_request",
           "drop_selected_subagent_option",
           "start_without_launch_approval",
           "start_before_verified_save",
