@@ -30,7 +30,8 @@ import zipfile
 DEFAULT_URL = "https://github.com/zuchengchen/goal-workflow"
 DEFAULT_REF = "master"
 SKILL_NAME = "goal-workflow"
-EXPECTED_BUNDLE_FILES = {"SKILL.md", "agents/openai.yaml"}
+EXPECTED_BUNDLE_FILES = ("SKILL.md", "agents/openai.yaml")
+STAGE_MARKER = ".goal-workflow-stage"
 FULL_SHA_RE = re.compile(r"[0-9a-fA-F]{40}")
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 MAX_EXTRACTED_BYTES = 64 * 1024 * 1024
@@ -93,8 +94,8 @@ def _parse_frontmatter(path: Path) -> tuple[dict[str, str], str]:
     for line in lines[1:closing]:
         if not line.strip():
             continue
-        match = re.fullmatch(r"([a-z][a-z0-9_-]*):\s*(.+)", line)
-        if not match:
+        match = re.fullmatch(r"([a-z][a-z0-9_-]*): +(.+)", line)
+        if not match or "\t" in line:
             raise UpdateError(f"unsupported frontmatter syntax in {path}: {line!r}")
         key, raw_value = match.groups()
         if key in metadata:
@@ -115,7 +116,7 @@ def _parse_agent_metadata(path: Path) -> dict[str, str]:
     for line in meaningful[1:]:
         if "\t" in line:
             raise UpdateError(f"tabs are not allowed in {path}")
-        match = re.fullmatch(r"  ([a-z][a-z0-9_]*):\s*(.+)", line)
+        match = re.fullmatch(r"  ([a-z][a-z0-9_]*): +(.+)", line)
         if not match:
             raise UpdateError(f"unsupported metadata syntax in {path}: {line!r}")
         key, raw_value = match.groups()
@@ -125,15 +126,26 @@ def _parse_agent_metadata(path: Path) -> dict[str, str]:
     return values
 
 
+def is_link(path: Path) -> bool:
+    """Include Windows junctions, also on Python versions without Path.is_junction."""
+    info = path.lstat()
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
 def validate_bundle(skill: Path, *, identity_only: bool = False) -> None:
-    if (not identity_only and skill.name != SKILL_NAME) or not skill.is_dir() or skill.is_symlink():
+    if (not identity_only and skill.name != SKILL_NAME) or not skill.is_dir() or is_link(skill):
         raise UpdateError(f"invalid {SKILL_NAME} skill directory: {skill}")
 
-    all_entries = list(skill.rglob("*"))
-    if any(entry.is_symlink() for entry in all_entries):
-        raise UpdateError(f"symbolic links are not allowed in the skill bundle: {skill}")
+    # Inspect both levels explicitly. Recursive glob can silently skip unreadable entries.
+    entries = {entry.name for entry in skill.iterdir()}
+    if ".git" in entries or "skills" in entries:
+        raise UpdateError(f"refusing to manage a source checkout as an installation: {skill}")
     skill_md = skill / "SKILL.md"
-    metadata, _ = _parse_frontmatter(skill_md)
+    if not skill_md.is_file() or is_link(skill_md):
+        raise UpdateError(f"expected a regular metadata file: {skill_md}")
+    metadata, body = _parse_frontmatter(skill_md)
     if set(metadata) != {"name", "description"}:
         raise UpdateError(f"{skill_md} frontmatter must contain only name and description")
     if metadata.get("name") != SKILL_NAME:
@@ -142,19 +154,22 @@ def validate_bundle(skill: Path, *, identity_only: bool = False) -> None:
     if not 1 <= len(description) <= 1024 or "$goal-workflow" not in description:
         raise UpdateError(f"{skill_md} has an invalid description")
     if identity_only:
+        if any(is_link(entry) for entry in skill.rglob("*")):
+            raise UpdateError(f"links are not allowed in the skill bundle: {skill}")
         return
 
-    files = {
-        entry.relative_to(skill).as_posix()
-        for entry in all_entries
-        if entry.is_file()
-    }
-    if files != EXPECTED_BUNDLE_FILES:
-        raise UpdateError(
-            f"canonical skill bundle must contain exactly {sorted(EXPECTED_BUNDLE_FILES)}; "
-            f"got {sorted(files)}"
-        )
-    agent_metadata = _parse_agent_metadata(skill / "agents" / "openai.yaml")
+    if not body.strip():
+        raise UpdateError(f"{skill_md} must contain skill instructions after the frontmatter")
+    agents = skill / "agents"
+    agent_file = agents / "openai.yaml"
+    if (
+        entries != {"SKILL.md", "agents"}
+        or is_link(agents) or not agents.is_dir()
+        or {p.name for p in agents.iterdir()} != {"openai.yaml"}
+        or is_link(agent_file) or not agent_file.is_file()
+    ):
+        raise UpdateError(f"expected only {EXPECTED_BUNDLE_FILES} in {skill}")
+    agent_metadata = _parse_agent_metadata(agent_file)
     if set(agent_metadata) != {"display_name", "short_description", "default_prompt"}:
         raise UpdateError(f"{skill}/agents/openai.yaml has invalid interface keys")
     if not 1 <= len(agent_metadata["display_name"]) <= 64:
@@ -287,7 +302,9 @@ def download_repository(owner: str, repo: str, ref: str, target: Path) -> Path:
 
 
 def resolve_destination(raw_dest: str | None) -> Path:
-    if raw_dest:
+    if raw_dest is not None:
+        if not raw_dest.strip():
+            raise UpdateError("--dest requires a non-empty path")
         candidate = Path(raw_dest).expanduser()
     else:
         codex_home = os.environ.get("CODEX_HOME")
@@ -296,7 +313,7 @@ def resolve_destination(raw_dest: str | None) -> Path:
 
     if candidate.name != SKILL_NAME:
         raise UpdateError(f"destination must be named {SKILL_NAME}: {candidate}")
-    if candidate.is_symlink():
+    if path_exists(candidate) and is_link(candidate):
         raise UpdateError(f"refusing to update a symbolic-link destination: {candidate}")
     try:
         parent = candidate.parent.resolve()
@@ -304,6 +321,8 @@ def resolve_destination(raw_dest: str | None) -> Path:
         raise UpdateError(f"could not resolve destination parent: {exc}") from exc
     if parent.name != "skills" or parent == parent.parent:
         raise UpdateError(f"destination must be directly inside a skills directory: {candidate}")
+    if parent != Path(os.path.abspath(candidate.parent)):
+        raise UpdateError(f"refusing a destination through a directory alias: {candidate}")
     return parent / SKILL_NAME
 
 
@@ -344,44 +363,77 @@ def is_goal_skill(path: Path) -> bool:
         return False
 
 
-def is_destination_path(path: Path, destination: Path) -> bool:
-    # Resolve the parent separately: a distinct leaf symlink can be unlinked,
-    # but traversing a parent symlink must never lead us to delete the target.
-    if path.parent.resolve() / path.name == destination.parent.resolve() / destination.name:
-        return True
-    return (
-        not path.is_symlink()
-        and path.exists()
-        and destination.exists()
-        and path.samefile(destination)
+# Record the actual entries before publication. An installation recreated under
+# the same name during this update is no longer the candidate we inspected.
+Fingerprint = tuple[tuple[int, int, int, int, int], ...]
+
+
+def duplicate_fingerprint(path: Path, destination: Path, source: Path) -> Fingerprint:
+    if path.parent.resolve(strict=True) != path.parent.absolute():
+        raise UpdateError("parent directory is an alias")
+    if path.name != SKILL_NAME or path.parent.name != "skills":
+        raise UpdateError("unexpected installation path")
+    if source.is_relative_to(path) or destination.is_relative_to(path):
+        raise UpdateError("contains source or destination")
+
+    if path.is_symlink():
+        # Only unlink a separate, direct alias of our own destination.
+        if path.resolve(strict=True) != destination:
+            raise UpdateError("link to a different target")
+        validate_bundle(destination)
+        entries = [path]
+    else:
+        if is_link(path) or os.path.ismount(path):
+            raise UpdateError("linked or mounted directory")
+        real = path.resolve(strict=True)
+        if real.is_relative_to(source / "skills") or real.samefile(source / "skills" / SKILL_NAME):
+            raise UpdateError("source directory")
+        if destination.exists() and real.samefile(destination):
+            raise UpdateError("destination alias")
+        validate_bundle(path)
+        entries = [path, path / "agents", *(path / name for name in EXPECTED_BUNDLE_FILES)]
+
+    return tuple(
+        (entry.st_dev, entry.st_ino, entry.st_ctime_ns, entry.st_mtime_ns, entry.st_size)
+        for entry in (item.lstat() for item in entries)
     )
 
 
-def duplicate_installations(destination: Path) -> list[Path]:
-    try:
-        return [
-            path
-            for path in candidate_duplicate_paths(destination)
-            if path_exists(path) and not is_destination_path(path, destination) and is_goal_skill(path)
-        ]
-    except OSError as exc:
-        raise UpdateError(f"could not inspect duplicate installations: {exc}") from exc
-
-
-def prune_duplicates(paths: list[Path], destination: Path) -> int:
-    removed = 0
-    for path in paths:
+def duplicate_installations(destination: Path, source: Path) -> dict[Path, Fingerprint]:
+    candidates = {}
+    for path in candidate_duplicate_paths(destination):
+        if path == destination or not path_exists(path):
+            continue
         try:
-            # Recheck after replacement; aliases or candidates may have changed
-            # since discovery, and another candidate may already be gone.
-            if not path_exists(path) or is_destination_path(path, destination):
+            candidates[path] = duplicate_fingerprint(path, destination, source)
+        except (OSError, RuntimeError, UpdateError) as exc:
+            print(f"Keeping possible duplicate {path}: {exc}", file=sys.stderr)
+    return candidates
+
+
+def prune_duplicates(
+    candidates: dict[Path, Fingerprint], destination: Path, source: Path
+) -> int:
+    removed = 0
+    for path, original in candidates.items():
+        removing = False
+        try:
+            if not path_exists(path):
                 continue
-            if not is_goal_skill(path):
-                raise UpdateError(f"duplicate installation identity changed: {path}")
-            remove_path(path)
-            removed += 1
-        except OSError as exc:
-            raise UpdateError(f"could not remove duplicate installation {path}: {exc}") from exc
+            if path.parent.resolve(strict=True) != path.parent.absolute():
+                raise UpdateError("parent directory changed")
+            # We hold the destination lock. Never wait for a second lock:
+            # two concurrent updaters may each be the other's candidate.
+            with UpdateLock(path.parent, wait=False):
+                if duplicate_fingerprint(path, destination, source) != original:
+                    raise UpdateError("installation changed during update")
+                removing = True
+                remove_path(path)
+                removed += 1
+        except (OSError, RuntimeError, UpdateError) as exc:
+            if removing:
+                raise UpdateError(f"could not clean up duplicate installation {path}: {exc}") from exc
+            print(f"Keeping possible duplicate {path}: {exc}", file=sys.stderr)
     return removed
 
 
@@ -410,7 +462,8 @@ def windows_pid_alive(pid: int) -> bool:
 
 
 class UpdateLock:
-    def __init__(self, parent: Path) -> None:
+    def __init__(self, parent: Path, *, wait: bool = True) -> None:
+        self.wait = wait
         self.parent = parent
         self.path = parent / LOCK_NAME
         self.owner_path = self.path / "owner.json"
@@ -503,10 +556,11 @@ class UpdateLock:
 
     def __enter__(self) -> "UpdateLock":
         try:
-            self.parent.mkdir(parents=True, exist_ok=True)
+            if self.wait:
+                self.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise UpdateError(f"could not create lock parent: {exc}") from exc
-        deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
+        deadline = time.monotonic() + (LOCK_TIMEOUT_SECONDS if self.wait else 0)
         try:
             self._acquire_guard(deadline)
             return self._acquire_owner(deadline)
@@ -536,7 +590,7 @@ class UpdateLock:
             except FileExistsError:
                 if self.path.is_symlink():
                     raise UpdateError(f"update lock path is a symbolic link: {self.path}")
-                if self._is_stale():
+                if self.wait and self._is_stale():
                     try:
                         if self.path.is_dir():
                             shutil.rmtree(self.path)
@@ -567,6 +621,41 @@ class UpdateLock:
             self._release_guard()
 
 
+def create_stage(parent: Path) -> Path:
+    stage = Path(tempfile.mkdtemp(prefix=".goal-workflow.install.", dir=parent))
+    try:
+        (stage / STAGE_MARKER).write_text(stage.name, encoding="utf-8")
+    except OSError:
+        shutil.rmtree(stage)
+        raise
+    return stage
+
+
+def verify_stage(stage: Path) -> None:
+    marker = stage / STAGE_MARKER
+    if (
+        is_link(stage) or not stage.is_dir()
+        or not marker.is_file() or is_link(marker)
+        or marker.stat().st_size != len(stage.name.encode("utf-8"))
+        or marker.read_bytes() != stage.name.encode("utf-8")
+        or any(child.name not in {SKILL_NAME, STAGE_MARKER} for child in stage.iterdir())
+    ):
+        raise UpdateError(f"unrecognized staging residue requires review: {stage}")
+    # A crash may have left only a subset of the two expected files.
+    skill = stage / SKILL_NAME
+    for directory in (skill, skill / "agents"):
+        if not path_exists(directory):
+            continue
+        if is_link(directory) or not directory.is_dir():
+            raise UpdateError(f"unexpected staging entry: {directory}")
+        for entry in directory.iterdir():
+            if entry == skill / "agents":
+                continue
+            if (entry.relative_to(skill).as_posix() not in EXPECTED_BUNDLE_FILES
+                    or is_link(entry) or not entry.is_file()):
+                raise UpdateError(f"unexpected staging entry: {entry}")
+
+
 def recover_interrupted_update(destination: Path) -> list[str]:
     parent = destination.parent
     if not parent.exists():
@@ -574,6 +663,8 @@ def recover_interrupted_update(destination: Path) -> list[str]:
     install_paths = sorted(parent.glob(".goal-workflow.install.*"))
     replace_paths = sorted(parent.glob(".goal-workflow.replace.*"))
     messages: list[str] = []
+    for stage in install_paths:
+        verify_stage(stage)
 
     if not path_exists(destination):
         valid_replacements = [
@@ -624,7 +715,7 @@ def install_bundle(source: Path, destination: Path) -> None:
         destination_parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise UpdateError(f"could not create destination directory: {exc}") from exc
-    if destination.is_symlink():
+    if path_exists(destination) and is_link(destination):
         raise UpdateError(f"refusing to update a symbolic-link destination: {destination}")
     if path_exists(destination):
         if not destination.is_dir():
@@ -632,9 +723,7 @@ def install_bundle(source: Path, destination: Path) -> None:
         validate_bundle(destination, identity_only=True)
 
     try:
-        stage_root = Path(
-            tempfile.mkdtemp(prefix=".goal-workflow.install.", dir=destination_parent)
-        )
+        stage_root = create_stage(destination_parent)
     except OSError as exc:
         raise UpdateError(f"could not create staging directory: {exc}") from exc
     staged_skill = stage_root / SKILL_NAME
@@ -693,7 +782,9 @@ def install_bundle(source: Path, destination: Path) -> None:
 def resolve_source(
     source_dir: str | None, url: str, ref: str | None, temp_dir: Path
 ) -> tuple[Path, str | None]:
-    if source_dir:
+    if source_dir is not None:
+        if not source_dir.strip():
+            raise UpdateError("--source-dir requires a non-empty path")
         try:
             source = Path(source_dir).expanduser().resolve()
         except OSError as exc:
@@ -745,39 +836,40 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         destination = resolve_destination(args.dest)
-        if args.require_immutable_ref and args.source_dir:
-            raise UpdateError("--require-immutable-ref requires a GitHub URL, not --source-dir")
-        with UpdateLock(destination.parent):
-            recovery_messages = recover_interrupted_update(destination)
-            if args.no_replace and path_exists(destination):
-                raise UpdateError(
-                    f"destination already exists; rerun the local installer with --replace: {destination}"
-                )
-            duplicates = duplicate_installations(destination)
-            if duplicates and args.keep_duplicates:
-                print(
-                    "Keeping validated duplicate installations:\n"
-                    + "\n".join(f"- {path}" for path in duplicates),
-                    file=sys.stderr,
-                )
-            with tempfile.TemporaryDirectory(prefix="goal-workflow-update-") as temp_dir:
-                source, source_ref = resolve_source(
-                    args.source_dir, args.url, args.ref, Path(temp_dir)
-                )
-                if args.require_immutable_ref and not source_ref:
-                    raise UpdateError("an immutable source ref is required")
-                if args.require_immutable_ref and FULL_SHA_RE.fullmatch(source_ref or "") is None:
-                    raise UpdateError("--require-immutable-ref requires a full commit SHA")
+        if args.require_immutable_ref:
+            if args.source_dir is not None:
+                raise UpdateError("--require-immutable-ref requires a GitHub URL, not --source-dir")
+            if not FULL_SHA_RE.fullmatch(parse_source_url(args.url, args.ref)[2]):
+                raise UpdateError("--require-immutable-ref requires a full commit SHA")
+        with tempfile.TemporaryDirectory(prefix="goal-workflow-update-") as temp_dir:
+            source, source_ref = resolve_source(args.source_dir, args.url, args.ref, Path(temp_dir))
+            source = source.resolve()
+            canonical = (source / "skills" / SKILL_NAME).resolve()
+            if canonical.is_relative_to(destination) or destination.is_relative_to(canonical):
+                raise UpdateError(f"source and destination overlap: {destination}")
+            with UpdateLock(destination.parent):
+                recovery_messages = recover_interrupted_update(destination)
+                if args.no_replace and path_exists(destination):
+                    raise UpdateError(
+                        f"destination already exists; rerun the local installer with --replace: {destination}"
+                    )
+                duplicates = duplicate_installations(destination, source)
+                if duplicates and args.keep_duplicates:
+                    print(
+                        "Keeping validated duplicate installations:\n"
+                        + "\n".join(f"- {path}" for path in duplicates),
+                        file=sys.stderr,
+                    )
                 install_bundle(source, destination)
-            if duplicates and not args.keep_duplicates:
-                removed = prune_duplicates(duplicates, destination)
-                print(f"Removed {removed} duplicate installation(s).")
-            for message in recovery_messages:
-                print(message)
-            ref_message = f" at ref {source_ref}" if source_ref else ""
-            print(f"Updated {SKILL_NAME} at {destination}{ref_message}")
+                if duplicates and not args.keep_duplicates:
+                    removed = prune_duplicates(duplicates, destination, source)
+                    print(f"Removed {removed} duplicate installation(s).")
+                for message in recovery_messages:
+                    print(message)
+                ref_message = f" at ref {source_ref}" if source_ref else ""
+                print(f"Updated {SKILL_NAME} at {destination}{ref_message}")
         return 0
-    except UpdateError as exc:
+    except (OSError, RuntimeError, UpdateError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 

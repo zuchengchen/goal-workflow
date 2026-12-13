@@ -10,6 +10,7 @@ UPDATER="$SCRIPT_DIR/update-installed-skill.py"
 CANONICAL="$REPO_ROOT/skills/goal-workflow"
 
 TMP_ROOT="$(mktemp -d)"
+TMP_ROOT="$(cd "$TMP_ROOT" && pwd -P)"
 cleanup() {
   rm -rf "$TMP_ROOT"
 }

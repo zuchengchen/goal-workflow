@@ -16,6 +16,9 @@ class ToolSchema:
     reasoning: tuple[str, ...] = ("low", "medium", "high")
     total_slots: int = 4
     occupied_slots: int = 1  # Includes the parent and any unrelated agents.
+    create: bool = True
+    create_budget: bool = True
+    handoff_budget: bool = False
 
 
 class MockRuntime:
@@ -30,6 +33,7 @@ class MockRuntime:
         self.fail_read = False
         self.readback_override: bytes | None = None
         self.fail_activation = False
+        self.goal_status: str | None = None
 
     def inspect(self) -> ToolSchema:
         self.events.append(("inspect_subagent_capability", self.schema))
@@ -72,6 +76,8 @@ class MockRuntime:
         self.active_handles.difference_update(handles)
 
     def write_goal(self, path: str, content: bytes) -> None:
+        if path in self.files:
+            raise FileExistsError(path)
         self.events.append(("write_goal_file", path))
         if self.fail_write:
             raise OSError("simulated write failure")
@@ -81,10 +87,12 @@ class MockRuntime:
         self.events.append(("read_goal_file", path))
         if self.fail_read:
             raise OSError("simulated readback failure")
+        if path not in self.files:
+            raise FileNotFoundError(path)
         return self.files[path] if self.readback_override is None else self.readback_override
 
-    def activate(self) -> None:
-        self.events.append(("create_goal", None))
+    def activate(self, token_budget: int | None) -> None:
+        self.events.append(("create_goal", token_budget))
         if self.fail_activation:
             raise RuntimeError("simulated activation failure")
 
@@ -101,11 +109,24 @@ class GoalProtocol:
         self.approved_draft: tuple[str, bytes] | None = None
         self.execution_intent: str | None = None
         self.launch_authorized = False
+        self.published = False
+        self.token_budget: int | None = None
+
+    def slot_available(self) -> bool:
+        # This host permits creating only with no goal or a completed goal.
+        status = self.runtime.goal_status
+        self.runtime.events.append(("check_active_goal", status))
+        if status in (None, "complete"):
+            return True
+        self.runtime.events.append(("present_goal_conflict_choices", status))
+        return False
 
     def investigate(
         self, enabled: bool = True, model: str | None = None, reasoning: str | None = None,
         max_agents: int | None = None,
     ) -> None:
+        if not self.slot_available():
+            return
         schema = self.runtime.inspect()
         self.enabled = enabled
         if not enabled:
@@ -132,15 +153,22 @@ class GoalProtocol:
             options["max_agents"] = max_agents
         self.runtime.events.append(("configure_subagents", options))
 
-    def show_draft(self, path: str, content: bytes) -> None:
+    def show_draft(self, path: str, content: bytes, *, token_budget: int | None = None) -> None:
+        if token_budget is not None:
+            content += f"\n### Goal Tool Options\n\ntoken_budget: {token_budget}\n".encode()
         proposed = (path, content)
-        if proposed != self.draft:
-            self.approved_draft = None
-            self.execution_intent = None
-            self.launch_authorized = False
-            self.state = "drafted"
+        if proposed != self.draft or token_budget != self.token_budget:
+            self.invalidate_approval()
         self.draft = proposed
+        self.token_budget = token_budget
         self.runtime.events.append(("show_draft", proposed))
+
+    def invalidate_approval(self) -> None:
+        self.approved_draft = None
+        self.execution_intent = None
+        self.launch_authorized = False
+        self.published = False
+        self.state = "drafted"
 
     def approve_draft(self, choice: str) -> None:
         if self.state != "drafted":
@@ -162,6 +190,8 @@ class GoalProtocol:
             raise RuntimeError("the displayed content and path are not approved")
         path, content = self.approved_draft
         if self.runtime.read_goal(path) != content:
+            if self.state in {"saved", "start_approved"}:
+                self.invalidate_approval()
             raise RuntimeError("saved content does not match the approved draft")
         self.runtime.events.append(("verify_saved_file", path))
 
@@ -171,8 +201,24 @@ class GoalProtocol:
         if self.approved_draft is None:
             raise RuntimeError("no approved draft")
         path, content = self.approved_draft
-        self.runtime.write_goal(path, content)
-        self.verify_saved_file()
+        retry_read = self.published
+        if retry_read:
+            self.runtime.events.append(("recheck_retry_path", path))
+        else:
+            self.runtime.events.append(("recheck_path", path))
+            try:
+                self.runtime.write_goal(path, content)
+            except OSError:
+                self.runtime.events.append(("report_save_failure", path))
+                raise
+            self.published = True
+        try:
+            self.verify_saved_file()
+        except (OSError, RuntimeError) as error:
+            self.runtime.events.append(("report_readback_failure", path))
+            if retry_read and isinstance(error, (FileNotFoundError, RuntimeError)):
+                self.runtime.events.append(("prompt_path_collision", path))
+            raise
         self.state = "saved"
         if not self.launch_authorized:
             return False
@@ -191,22 +237,43 @@ class GoalProtocol:
         self.verify_saved_file()
         self.state = "start_approved"
         self.runtime.events.append(("start_approved", True))
-        self.runtime.activate()
+        if not self.slot_available():
+            return False
+        schema = self.runtime.schema
+        budget_supported = schema.create_budget if schema.create else schema.handoff_budget
+        if self.token_budget is not None and not budget_supported:
+            self.runtime.events.append(("explain_budget_limitation", self.token_budget))
+            return False
+        if not schema.create:
+            self.runtime.events.append(("slash_handoff", self.token_budget))
+            return False
+        self.runtime.activate(self.token_budget)
         self.state = "active"
         if not self.enabled:
             return True
         ready = list(tasks)
         handles: list[str] = []
+        dispatched: set[str] = set()
         while ready or handles:
             capacity = self.runtime.available_slots()
             if self.max_agents is not None:
                 capacity = min(capacity, max(0, self.max_agents - len(handles)))
             count = min(len(ready), capacity)
             if count:
-                handles.extend(self.runtime.dispatch(ready[:count], self.model, self.reasoning))
+                batch = self.runtime.dispatch(ready[:count], self.model, self.reasoning)
+                if (
+                    len(batch) != count
+                    or any(not isinstance(handle, str) or not handle.strip() for handle in batch)
+                    or len(set(batch)) != count
+                    or not dispatched.isdisjoint(batch)
+                ):
+                    self.runtime.events.append(("report_dispatch_mismatch", tuple(batch)))
+                    return False
+                dispatched.update(batch)
+                handles.extend(batch)
                 del ready[:count]
             if not handles:
-                self.runtime.events.append(("wait_for_agents", "runtime capacity reached"))
+                self.runtime.events.append(("wait_for_capacity", tuple(ready)))
                 return False
             statuses = self.runtime.join(handles)
             if set(statuses) != set(handles) or any(
@@ -215,6 +282,7 @@ class GoalProtocol:
                 return False
             completed = [handle for handle, status in statuses.items() if status == "completed"]
             if not completed:
+                self.runtime.events.append(("wait_for_agents", tuple(handles)))
                 return False
             self.runtime.release(completed)
             handles = [handle for handle in handles if handle not in completed]
@@ -237,6 +305,7 @@ class GoalProtocolTests(unittest.TestCase):
     def assert_not_started(self, protocol: GoalProtocol) -> None:
         names = [name for name, _ in protocol.runtime.events]
         self.assertNotIn("create_goal", names)
+        self.assertNotIn("slash_handoff", names)
         self.assertNotIn("dispatch_subagent", names)
 
     def test_one_combined_approval_saves_verifies_activates_and_dispatches(self) -> None:
@@ -334,7 +403,8 @@ class GoalProtocolTests(unittest.TestCase):
         self.assertFalse(protocol.save_and_maybe_start(["one", "two"]))
         names = [name for name, _ in protocol.runtime.events]
         self.assertNotIn("dispatch_subagent", names)
-        self.assertEqual(names.count("wait_for_agents"), 1)
+        self.assertEqual(names.count("wait_for_capacity"), 1)
+        self.assertNotIn("wait_for_agents", names)
 
     def test_disabled_subagents_continue_serially(self) -> None:
         protocol = self.make_protocol(enabled=False)
@@ -349,6 +419,30 @@ class GoalProtocolTests(unittest.TestCase):
                 protocol.runtime.statuses["child-2"] = status
                 protocol.approve_draft("1")
                 self.assertFalse(protocol.save_and_maybe_start(["one", "two"]))
+                if status == "pending":
+                    self.assertIn(("wait_for_agents", ("child-2",)), protocol.runtime.events)
+                    self.assertNotIn("wait_for_capacity", [name for name, _ in protocol.runtime.events])
+
+    def test_dispatch_requires_one_distinct_handle_per_task(self) -> None:
+        for batch in ([], ["a"], ["a", "b", "extra"], ["a", "a"], ["a", ""]):
+            with self.subTest(batch=batch):
+                protocol = self.make_protocol()
+                protocol.approve_draft("1")
+                # Mark every returned handle successful so a join-only check would pass.
+                protocol.runtime.statuses = {handle: "completed" for handle in batch}
+                with patch.object(protocol.runtime, "dispatch", return_value=batch):
+                    self.assertFalse(protocol.save_and_maybe_start(["one", "two"]))
+                self.assertIn(("report_dispatch_mismatch", tuple(batch)), protocol.runtime.events)
+                self.assertNotIn("join_subagents", [name for name, _ in protocol.runtime.events])
+
+    def test_new_dispatch_cannot_reuse_a_stale_receipt(self) -> None:
+        protocol = self.make_protocol()
+        protocol.runtime.schema = ToolSchema(occupied_slots=3)
+        protocol.approve_draft("1")
+        protocol.runtime.statuses["old"] = "completed"
+        with patch.object(protocol.runtime, "dispatch", return_value=["old"]):
+            self.assertFalse(protocol.save_and_maybe_start(["one", "two"]))
+        self.assertIn(("report_dispatch_mismatch", ("old",)), protocol.runtime.events)
 
     def test_join_requires_exactly_all_dispatched_handles(self) -> None:
         for result in ({}, {"child-1": "completed"}, {
@@ -414,6 +508,50 @@ class GoalProtocolTests(unittest.TestCase):
                 self.assertTrue(protocol.save_and_maybe_start(["one", "two"]))
                 self.assertEqual(sum(name == "save_start_approval" for name, _ in protocol.runtime.events), 1)
 
+    def test_readback_retry_preserves_an_external_edit_or_removal(self) -> None:
+        for replacement in (b"Approved goal\n", b"External edit\n", None):
+            with self.subTest(replacement=replacement):
+                protocol = self.make_protocol()
+                runtime = protocol.runtime
+                protocol.approve_draft("1")
+                runtime.fail_read = True
+                with self.assertRaises(OSError):
+                    protocol.save_and_maybe_start([])
+                runtime.fail_read = False
+                (path,) = runtime.files
+                if replacement is None:
+                    del runtime.files[path]
+                else:
+                    runtime.files[path] = replacement
+                before = runtime.files.copy()
+                if replacement == b"Approved goal\n":
+                    self.assertTrue(protocol.save_and_maybe_start([]))
+                else:
+                    with self.assertRaises((RuntimeError, FileNotFoundError)):
+                        protocol.save_and_maybe_start([])
+                    self.assert_not_started(protocol)
+                    assert_event_order(runtime.events, [
+                        "write_goal_file", "report_readback_failure",
+                        "recheck_retry_path", "prompt_path_collision",
+                    ])
+                self.assertEqual(runtime.files, before)
+                self.assertEqual([name for name, _ in runtime.events].count("write_goal_file"), 1)
+
+    def test_collision_after_failed_write_requires_overwrite_approval(self) -> None:
+        protocol = self.make_protocol()
+        runtime = protocol.runtime
+        protocol.approve_draft("1")
+        runtime.fail_write = True
+        with self.assertRaises(OSError):
+            protocol.save_and_maybe_start([])
+        runtime.fail_write = False
+        path = "/project/.codex/goals/task.md"
+        runtime.files[path] = b"Unrelated content"
+        with self.assertRaises(FileExistsError):
+            protocol.save_and_maybe_start([])
+        self.assertEqual(runtime.files[path], b"Unrelated content")
+        self.assert_not_started(protocol)
+
     def test_save_only_stops_saved_until_a_later_explicit_launch_request(self) -> None:
         protocol = self.make_protocol()
         protocol.approve_draft("2")
@@ -458,6 +596,59 @@ class GoalProtocolTests(unittest.TestCase):
                 self.assertFalse(protocol.save_and_maybe_start(["one"]))
                 self.assertEqual(protocol.runtime.files[path], content)
                 self.assert_not_started(protocol)
+
+    def test_occupied_slot_is_checked_at_discovery_and_again_at_start(self) -> None:
+        for status in ("active", "paused", "blocked"):
+            with self.subTest(status=status):
+                runtime = MockRuntime()
+                runtime.goal_status = status
+                GoalProtocol(runtime).investigate()
+                self.assertIn(("present_goal_conflict_choices", status), runtime.events)
+                protocol = self.make_protocol()
+                protocol.approve_draft("1")
+                protocol.runtime.goal_status = status
+                self.assertFalse(protocol.save_and_maybe_start(["one"]))
+                self.assertEqual(protocol.state, "start_approved")
+                self.assert_not_started(protocol)
+                protocol.runtime.goal_status = "complete"
+                self.assertTrue(protocol.start(["one"]))
+
+    def test_explicit_budget_requires_support_before_creation_or_handoff(self) -> None:
+        for create in (True, False):
+            with self.subTest(create=create):
+                runtime = MockRuntime()
+                protocol = GoalProtocol(runtime)
+                protocol.investigate()
+                protocol.show_draft("/goal.md", b"Goal\n", token_budget=24000)
+                protocol.approve_draft("1")
+                runtime.schema = ToolSchema(create=create, create_budget=False)
+                self.assertFalse(protocol.save_and_maybe_start([]))
+                self.assertIn(b"token_budget: 24000", runtime.files["/goal.md"])
+                self.assertEqual(protocol.state, "start_approved")
+                self.assertIn(("explain_budget_limitation", 24000), runtime.events)
+                self.assert_not_started(protocol)
+                assert_event_order(runtime.events, ["verify_saved_file", "explain_budget_limitation"])
+                runtime.schema = ToolSchema(create=create, handoff_budget=True)
+                self.assertEqual(protocol.start([]), create)
+                self.assertIn(("create_goal" if create else "slash_handoff", 24000), runtime.events)
+                self.assertEqual(protocol.state, "active" if create else "start_approved")
+
+    def test_activation_retry_rechecks_saved_content_before_creating_goal(self) -> None:
+        protocol = self.make_protocol()
+        protocol.approve_draft("1")
+        runtime = protocol.runtime
+        runtime.fail_activation = True
+        with self.assertRaisesRegex(RuntimeError, "activation failure"):
+            protocol.save_and_maybe_start([])
+        runtime.fail_activation = False
+        (path,) = runtime.files
+        runtime.files[path] = b"New file"
+        with self.assertRaisesRegex(RuntimeError, "does not match"):
+            protocol.start([])
+        self.assertEqual(runtime.files[path], b"New file")
+        self.assertEqual(protocol.state, "drafted")
+        self.assertFalse(protocol.launch_authorized)
+        self.assertEqual([name for name, _ in runtime.events].count("create_goal"), 1)
 
     def test_activation_failure_never_dispatches_and_retry_reuses_approval(self) -> None:
         protocol = self.make_protocol()

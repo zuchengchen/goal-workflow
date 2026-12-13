@@ -32,7 +32,7 @@ def run_updater(*args: str, env: dict[str, str], cwd: Path) -> subprocess.Comple
 
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="goal-workflow-smoke-") as temp_dir:
-        temp = Path(temp_dir)
+        temp = Path(temp_dir).resolve()
         test_user_dir = temp / "user"
         test_codex_dir = temp / "codex-home"
         test_project_dir = temp / "project"
@@ -103,7 +103,8 @@ def main() -> int:
         staging = parent / ".goal-workflow.install.smoke" / "goal-workflow"
         destination.rename(replacement)
         staging.mkdir(parents=True)
-        (staging / "stale-marker").write_text("stale\n", encoding="utf-8")
+        (staging.parent / ".goal-workflow-stage").write_text(staging.parent.name, encoding="utf-8")
+        (staging / "SKILL.md").write_text("incomplete", encoding="utf-8")
         result = run_updater("--source-dir", str(ROOT), env=env, cwd=test_project_dir)
         if result.returncode != 0 or not (destination / "SKILL.md").is_file():
             raise RuntimeError("updater did not recover an interrupted replacement")

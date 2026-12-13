@@ -3,7 +3,8 @@
 
 from __future__ import annotations
 
-from io import BytesIO
+from contextlib import redirect_stderr
+from io import BytesIO, StringIO
 import importlib.util
 from pathlib import Path
 import sys
@@ -60,6 +61,21 @@ class UpdaterHelperTests(unittest.TestCase):
         self.assertEqual(UPDATER.parse_source_url(UPDATER.DEFAULT_URL, sha)[2], sha)
         with self.assertRaises(UPDATER.UpdateError):
             UPDATER.parse_source_url(UPDATER.DEFAULT_URL, "x" * 40)
+
+    def test_immutable_ref_rejected_before_download_or_install(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.object(UPDATER, "download_repository") as download,
+            redirect_stderr(StringIO()) as error,
+        ):
+            dest = Path(temp).resolve() / "skills" / "goal-workflow"
+            code = UPDATER.main([
+                "--dest", str(dest), "--ref", "master", "--require-immutable-ref",
+            ])
+            self.assertEqual(code, 1)
+            self.assertIn("full commit SHA", error.getvalue())
+            download.assert_not_called()
+            self.assertFalse(dest.parent.exists())
 
     def test_download_retries_and_extracts_the_actual_payload(self) -> None:
         payload = archive_payload()

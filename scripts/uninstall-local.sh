@@ -20,7 +20,7 @@ DRY_RUN=0
 while (($#)); do
   case "$1" in
     --dest)
-      if (($# < 2)); then
+      if (($# < 2)) || [[ -z "$2" ]]; then
         printf 'ERROR: --dest requires a path\n' >&2
         exit 2
       fi

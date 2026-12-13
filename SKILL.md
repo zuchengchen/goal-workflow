@@ -56,7 +56,8 @@ If new information materially changes the objective, scope, verification, risks,
 
 At the beginning and again immediately before activation, inspect current goal state with a callable read tool when one is available.
 
-- If no goal is active, continue.
+- Check the host's actual creation rules. If it accepts only an empty slot or a `complete` goal, any unfinished goal still occupies the slot, including `paused` and `blocked`. Pausing alone does not release such a slot.
+- If the slot is available, continue. For an inactive goal that still occupies the slot, explain its status. Offer to resolve it using supported lifecycle actions, draft for later, or cancel. Recheck the slot before creation.
 - If a matching goal is active, ask whether to continue it, prepare a revised successor, or cancel this workflow. Continuing the existing goal exits this new-goal workflow without pretending that its states were traversed. Do not create a duplicate.
 - If a conflicting goal is active, identify the conflict and allow drafting for later only if the user wants that. Do not activate the new goal until the conflict is resolved.
 
@@ -138,7 +139,12 @@ Before drafting, show a concise coverage summary grouped by status. Map every re
 - an out-of-scope boundary; or
 - a stop condition that forbids guessing during execution.
 
-Keep its history visible as `Unresolved -> <treatment>`; do not relabel it as answered. Ask whether the user wants to investigate further or draft with those mappings. Do not draft until the user accepts the mapping. If an unresolved item would make execution unsafe or impossible, keep interviewing instead of converting it into an assumption.
+Keep its history visible as `Unresolved -> <treatment>`. If an unresolved item would make execution unsafe or impossible, keep interviewing. Otherwise offer two localized choices in the coverage summary, with the following internal meanings.
+
+1. Investigate further (`continue_discovery`).
+2. Accept the mappings and draft (`draft_with_mappings`).
+
+Interpret the reply against the choices actually presented. Never assign a fixed meaning to a bare yes or no at this checkpoint. Clarify ambiguous replies. Draft only on explicit acceptance of the mappings.
 
 ### Verification Integrity
 
@@ -162,7 +168,7 @@ Apply this built-in quality standard:
 - Make scope and out-of-scope boundaries explicit.
 - Preserve approved constraints, decisions, assumptions, unresolved mappings, risks, and external dependencies.
 - State when execution must stop and ask rather than guess.
-- Make completion impossible to claim before required verification passes, unless the user explicitly changes that standard.
+- Require every verification item in the approved goal to pass before completion. Changes to the completion standard require an explicitly approved goal revision.
 
 Resolve the save path before asking for save approval:
 
@@ -228,7 +234,7 @@ Follow the saved goal file at `<absolute-path>`; complete the task only when all
 
 ## Completion Rule
 
-Do not mark this goal complete until the objective is achieved and every required verification item passes, unless the user explicitly changes the completion standard.
+Do not mark this goal complete until the objective is achieved and every required verification item passes. Revise the goal with explicit approval before changing any required check.
 ```
 
 The `Goal Mode Objective` must be concise enough to pass directly to a goal tool or `/goal`; the saved file remains the detailed source of truth.
@@ -247,12 +253,12 @@ Enter `draft_approved` only after explicit approval of the displayed content and
 
 ### Save
 
-Only in `draft_approved`:
+Only save in `draft_approved`. Record whether the approved file was published. If publication succeeded but destination readback failed, retry by reading the destination again without writing. On an exact match continue to step 6. If the file differs or disappeared, leave it untouched and return to the path collision decision. If unreadable or publication is uncertain, stop and report the uncertainty. Never reuse overwrite permission after publication. Retry a failed pre-publication write only after rechecking the path. If a previously approved overwrite target has changed, obtain fresh overwrite approval.
 
 1. Recheck collision state immediately before writing.
 2. Create the parent `.codex/goals/` directory if needed.
 3. Write the exact approved content to a unique temporary file in the same directory. Refuse replacement if a collision appeared and no separate overwrite approval exists.
-4. Re-read the temporary file and compare it with the approved content, then atomically rename it to the approved destination. Remove the temporary file after any failure; preserve the existing destination unless replacement was separately approved.
+4. Re-read the temporary file and compare it with the approved content, then atomically rename it to the approved destination. Use an atomic operation that fails if the destination appears unless overwrite was separately approved. Remove the temporary file after any failure and preserve the existing destination unless replacement was separately approved.
 5. Re-read the destination from the absolute path and compare it with the approved content.
 6. Enter `saved` only on an exact match; otherwise report the error and remain `draft_approved`.
 
@@ -260,16 +266,16 @@ Report the absolute path and a concise objective summary. For `save_and_start`, 
 
 ### Start
 
-Recheck existing goal state after entering `start_approved`. A later explicit request to start a previously save-only goal grants launch permission for that unchanged saved goal; re-read and verify the file before entering `start_approved`, without asking the user to repeat the request.
+Recheck existing goal state after entering `start_approved`. A later explicit request to start a previously save-only goal grants launch permission for that unchanged saved goal. Before entering `start_approved` for a later launch, and before every activation retry, verify the saved bytes against the approved content again. Stop on missing or unreadable files. A changed file requires a new draft and approval. Preserve launch authorization for an unchanged verified goal without asking again.
 
-- If `create_goal` or an equivalent compatible tool is callable and no conflicting goal is active, create the goal with the concise `Goal Mode Objective`.
-- Pass `token_budget` only when the user explicitly requested a token budget or supplied its numeric value, and preserve that value in the saved `Goal Tool Options` section so resumed execution can recover it. Never infer it from interview depth, task size, or available context.
-- If a matching goal is already active, do not create a duplicate; confirm that it is the execution target.
-- If a conflict remains, use the Existing Goal rules and remain `start_approved` until resolved.
-- If no create tool is callable, provide the exact localized handoff command: `/goal <Goal Mode Objective>`. Do not claim activation until the user confirms running it or observable goal state confirms it.
+- If a matching goal is already active, confirm that it is the execution target and avoid creating a duplicate. Otherwise, if the slot is occupied, follow Existing Goal and remain `start_approved` until resolved.
+- Pass `token_budget` only when explicitly requested by the user. Preserve the exact value in `Goal Tool Options` for resumption. Never infer it from interview depth, task size, or available context.
+- With an explicit budget, first confirm that the creation tool or documented handoff supports that value. If support is missing or uncertain, explain the limitation and wait in `start_approved` for a supported route or an explicitly approved revision. Never issue an unbudgeted launch or handoff in its place.
+- If the slot is available and `create_goal` or an equivalent tool is callable, create the goal with the concise `Goal Mode Objective` and any approved budget.
+- If no create tool is callable, provide the localized handoff `/goal <Goal Mode Objective>` with any approved budget applied using the host's supported syntax. Confirm execution through observed state or the user.
 - If Goal mode itself is unavailable, explain how to enable the host's goals feature, but do not claim the workflow is `active`.
 
-Enter `active` only after activation is confirmed.
+Enter `active` only after activation is confirmed and any explicit budget is verified, including for a matching goal.
 
 ### Execute
 
@@ -278,7 +284,7 @@ Once active, treat the saved goal file as read-only and as the source of truth:
 - Work only within its scope and approved direction.
 - Stop on its stop conditions instead of guessing.
 - Run every required verification item and report actual results.
-- Treat skipped, zero-work, missing, stale, unreadable, truncated, or otherwise indeterminate evidence as failed verification unless the saved prompt explicitly defines it as acceptable.
+- Skipped checks, zero work, and missing, stale, unreadable, truncated, or otherwise indeterminate evidence can never pass verification. Report the gap and obtain fresh evidence. A change to required checks must follow the material goal-revision rules below.
 - When a check fails, distinguish product failure from verifier or environment failure. Do not change product behavior merely to appease a false positive or treat a verifier failure as success. Repair a project-owned verifier only when scope permits and the acceptance criterion remains unchanged; otherwise follow the material goal-revision rules.
 - Do not silently edit the active goal file. If the goal must change materially, stop execution, obtain explicit user direction, create a versioned successor by default, and show its complete draft and path for a new combined save-and-start or save-only confirmation.
 - Mark complete only when the objective is achieved and all required evidence passes. Mark blocked only when the applicable goal-tool contract permits it and the task is genuinely blocked.
@@ -291,13 +297,17 @@ When the saved `Subagent Options` says `enabled: true`:
 
 - Keep one parent Goal as the controller. Before dispatch, derive independent tasks with explicit inputs, outputs, ownership, and a completion signal. Recheck capacity and fill all available worker slots up to the number of ready tasks and any explicit user cap; account for the parent and other occupied slots under the runtime's counting rules. A single useful task may use one worker. Do not invent redundant work or edit shared state to increase worker count.
 - Call only the exposed dispatch operation (for example, `spawn_agent`). Omit both model and reasoning overrides for the default `inherit` settings, and use the context mode that preserves inheritance. Pass an explicit saved override only when the schema accepts it, including any context-mode requirements. Do not send saved policy fields such as `parallelism` as unsupported tool arguments.
-- Start eligible siblings concurrently and retain every returned handle. Collect completed results through exposed join/status operations, then reuse a worker or release its slot using supported operations and dispatch the next ready task without waiting for unrelated siblings. Do not assume completion frees a slot or cancel unrelated agents to make room. Every dispatched handle and task result must be accounted for before integration or final verification; pending, failed, missing, or stale results cannot count as a completed batch.
+- Start eligible siblings concurrently and retain every returned handle. Verify one distinct, current handle per dispatched task before removing tasks from the ready queue. Reconcile missing, duplicate, extra, or stale handles before proceeding. Never blindly dispatch the batch again. Collect completed results through exposed join/status operations, then reuse a worker or release its slot using supported operations and dispatch the next ready task without waiting for unrelated siblings. Do not assume completion frees a slot or cancel unrelated agents to make room. Every dispatched handle and task result must be accounted for before integration or final verification; pending, failed, missing, or stale results cannot count as a completed batch.
 - Subagents must not edit shared source, shared manifests, the active goal file, or Goal status. The parent validates returned artifacts, merges them at one integration point, runs the required verification, and decides completion.
 - A capacity response means wait for or reuse capacity, not change model or reasoning settings. For other dispatch/join failures or unavailable inherited or selected settings, record the exact failure. Continue serially only when the saved fallback permits that condition; otherwise stop and ask instead of silently changing the approved plan. Investigate failed children and preserve their unfinished work.
 
 #### Waiting For Agents
 
-`Waiting for agents` is a runtime wait status, not a Goal workflow state. It normally means the parent has dispatched one or more child handles and is waiting for a running or queued child result. Before waiting, inspect callable agent status and confirm the handles belong to the current Goal and batch. A long wait can also indicate a queued worker at the runtime concurrency limit, a failed child whose completion signal was not delivered, an open tool call, or stale dispatcher/UI state after a resumed Goal. Do not poll blindly, create a duplicate Goal, or claim progress without a result. If no current pending handle exists, report the runtime inconsistency and use the exposed cancellation or `/goal` lifecycle command only when the tool or command is actually supported; otherwise stop and ask the user. A Goal with `enabled: false` must not dispatch agents.
+`Waiting for agents` is a runtime wait status. Inspect current capacity and the Goal's own handles before interpreting it.
+
+- If all slots are occupied and this Goal has no pending children, report waiting for capacity. Continue independent parent work or await a capacity signal. Recheck availability before dispatch. Never claim another Goal's handles.
+- When awaiting dispatched work, confirm that each pending handle belongs to this Goal and batch. Check for queued work, failed children, open tool calls, or stale state after resumption. A child wait without a pending handle or capacity explanation requires reporting the inconsistency. Use only supported cancellation or `/goal` lifecycle actions. If none is available, stop and ask the user.
+- Do not poll blindly, create a duplicate Goal, or claim progress without a result. A Goal with `enabled: false` must not dispatch agents.
 
 ## Resume Rules
 

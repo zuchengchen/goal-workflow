@@ -8,6 +8,8 @@ import json
 import re
 import stat
 import sys
+from graphlib import CycleError, TopologicalSorter
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -16,22 +18,41 @@ SKILL_NAME = "goal-workflow"
 INSTALL_URL = (
     "https://github.com/zuchengchen/goal-workflow"
 )
-REQUIRED_EVAL_CATEGORIES = {
-    "narrow",
-    "ambiguous",
-    "exhaustive",
-    "reject_save",
-    "save_only",
-    "conflicting_goal",
-    "no_goal_tool",
-    "path_collision",
-    "non_chinese",
-    "token_budget",
-    "verification_integrity",
-    "subagent_options",
-    "save_failure",
-    "readback_failure",
-    "approval_invalidation",
+CATEGORY_TERMINALS = {
+    "narrow": "goal_started",
+    "ambiguous": "saved_not_started",
+    "exhaustive": "goal_started",
+    "reject_save": "awaiting_revision",
+    "save_only": "saved_not_started",
+    "conflicting_goal": "waiting_on_conflict",
+    "no_goal_tool": "slash_handoff",
+    "path_collision": "path_collision_prompt",
+    "non_chinese": "awaiting_question",
+    "token_budget": "goal_started",
+    "verification_integrity": "saved_not_started",
+    "subagent_options": "goal_started",
+    "save_failure": "save_failed",
+    "readback_failure": "readback_failed",
+    "approval_invalidation": "awaiting_revision",
+}
+BRANCH_TERMINALS = {
+    "save-only-later-start": "goal_started",
+    "readback-retry-collision": "path_collision_prompt",
+    "budget-handoff-unavailable": "awaiting_budget_decision",
+}
+CONFLICT_STATES = {
+    "conflicting-active-goal": "conflicting",
+    "paused-goal": "paused",
+    "blocked-goal": "blocked",
+}
+
+# Categories alone cannot distinguish a missing opt-out, late start, or
+# invalidation branch. Require these decisive scenarios by stable case ID.
+REQUIRED_BRANCHES = {
+    "subagent-default-max", "subagent-explicit-opt-out", "subagent-explicit-cap",
+    "subagent-options", "subagent-capacity-full", "subagent-handle-mismatch",
+    "save-only-choice", "combined-content-change", "combined-path-change",
+    "combined-readback-failure", "explicit-token-budget", *CONFLICT_STATES, *BRANCH_TERMINALS,
 }
 
 
@@ -110,7 +131,10 @@ def parse_frontmatter(text: str, path: Path, checks: Checks) -> tuple[dict[str, 
     for line_number, line in enumerate(lines[1:closing], start=2):
         if not line.strip():
             continue
-        match = re.fullmatch(r"([a-z][a-z0-9_-]*):\s*(.+)", line)
+        if "\t" in line:
+            checks.errors.append(f"tabs are not allowed in {path}:{line_number}")
+            continue
+        match = re.fullmatch(r"([a-z][a-z0-9_-]*): +(.+)", line)
         if not match:
             checks.errors.append(
                 f"unsupported frontmatter syntax in {path}:{line_number}: {line!r}"
@@ -167,7 +191,7 @@ def parse_openai_yaml(path: Path, text: str, checks: Checks) -> dict[str, str]:
         if "\t" in line:
             checks.errors.append(f"tabs are not allowed in {path}:{line_number}")
             continue
-        match = re.fullmatch(r"  ([a-z][a-z0-9_]*):\s*(.+)", line)
+        match = re.fullmatch(r"  ([a-z][a-z0-9_]*): +(.+)", line)
         if not match:
             checks.errors.append(
                 f"unsupported agents metadata syntax in {path}:{line_number}: {line!r}"
@@ -363,6 +387,28 @@ def validate_combined_approval(body: str, path: Path, checks: Checks) -> None:
         require_pattern(checks, normalized, pattern, f"{path} must {requirement}")
 
 
+def validate_path_safety(body: str, path: Path, checks: Checks) -> None:
+    # A log parser's "benign collision" or the draft template cannot stand
+    # in for the actual instructions about the destination file.
+    rules = {
+        "Draft": (
+            "check whether the path already exists before approval",
+            "overwriting requires a separate, explicit approval tied to the exact absolute path",
+        ),
+        "Save": (
+            "recheck collision state immediately before writing",
+            "refuse replacement if a collision appeared and no separate overwrite approval exists",
+            "atomically rename it to the approved destination",
+            "preserve the existing destination unless replacement was separately approved",
+        ),
+    }
+    for heading, requirements in rules.items():
+        match = re.search(rf"^### {heading}\n(.*?)(?=^#{{1,3}} |^```|\Z)", body, re.M | re.S)
+        section = " ".join(match[1].lower().split()) if match else ""
+        for rule in requirements:
+            checks.require(rule in section, f"{path} {heading} must {rule}")
+
+
 def validate_workflow(body: str, path: Path, checks: Checks) -> None:
     normalized = re.sub(r"\s+", " ", body)
     for mode in ("Fast", "Standard", "Exhaustive"):
@@ -421,8 +467,7 @@ def validate_workflow(body: str, path: Path, checks: Checks) -> None:
         "/goal <Goal Mode Objective>" in body or "/goal Follow" in body,
         f"{path} must include an exact /goal handoff form tied to the saved objective",
     )
-    checks.require("collision" in body.lower(), f"{path} must define goal-file collision handling")
-    checks.require("atomic" in body.lower(), f"{path} must require an atomic goal-file write")
+    validate_path_safety(body, path, checks)
     checks.require(
         ".codex/goals/" in body,
         f"{path} must use the repository-local .codex/goals/ location",
@@ -541,9 +586,171 @@ def validate_string_list(
     return result
 
 
+def validate_eval_protocol(case: dict[str, Any], label: str, checks: Checks) -> None:
+    """Check the decision and action chains after the structural checks pass."""
+    expected, setup = case["expected"], case["setup"]
+    state = expected["terminal_state"]
+    forbidden = set(expected["forbidden_actions"])
+    edges = {(item["before"], item["after"]) for item in expected["tool_order"]}
+    order = TopologicalSorter()
+    for before, after in edges:
+        order.add(after, before)
+        checks.require(
+            not forbidden.intersection((before, after)),
+            f"{label} orders a forbidden action in {before} -> {after}",
+        )
+    try:
+        order.prepare()
+    except CycleError as exc:
+        checks.errors.append(f"{label} cyclic tool_order: {exc.args[1]}")
+
+    def require_chain(*chain: str) -> None:
+        for edge in pairwise(chain):
+            checks.require(edge in edges, f"{label} must order {edge[0]} before {edge[1]}")
+
+    replies = [(r["at"], r["content"]) for r in case["checkpoint_replies"]]
+    if state in {"waiting_on_conflict", "awaiting_question"}:
+        checks.require(not replies, f"{label} stops before any answers")
+        if state == "waiting_on_conflict":
+            required = CONFLICT_STATES.get(case["id"], "conflicting")
+            checks.require(setup["active_goal"] == required, f"{label} requires a {required} goal")
+            require_chain("check_active_goal", "present_goal_conflict_choices")
+        return
+
+    # The final coverage decision follows the actual question's meaning.
+    # A bare 'n' cannot establish consent to draft.
+    coverage = [("coverage_summary", "draft_with_mappings")]
+    if case["category"] == "exhaustive":
+        coverage = [
+            ("first_coverage_summary", "continue_discovery"),
+            ("second_coverage_summary", "draft_with_mappings"),
+        ]
+    if case["category"] in {"ambiguous", "exhaustive"}:
+        coverage.insert(0, ("direction_approval", "y"))
+    if case["id"] == "subagent-options":
+        coverage = [
+            ("subagent_need", "1"), ("subagent_model", "inherit"), ("subagent_reasoning", "high"),
+        ] + coverage
+    checks.require(replies[:len(coverage)] == coverage, f"{label} needs explicit discovery decisions")
+    decisions = replies[len(coverage):]
+    if case["category"] == "path_collision":
+        checks.require(not decisions and setup["goal_file"] == "exists", f"{label} stops at collision")
+        require_chain("reserve_path", "prompt_path_collision")
+        return
+
+    if not decisions or decisions[0][0] != "save_start_approval":
+        checks.errors.append(f"{label} requires save_start_approval after discovery")
+        return
+    choice = decisions[0][1].strip().lower()
+    followups = [at for at, _ in decisions[1:]]
+    if case["category"] == "reject_save":
+        checks.require(choice == "n" and not followups, f"{label} requires rejection")
+        checks.require({"write_goal_file", "create_goal"} <= forbidden, f"{label} cannot write or launch")
+        return
+
+    save_only = state == "saved_not_started" or case["category"] == "save_only"
+    if save_only:
+        checks.require(
+            choice in {"2", "save only", "save only; do not start yet."},
+            f"{label} requires a save-only reply",
+        )
+    else:
+        checks.require(choice in {"1", "y"}, f"{label} requires combined authorization")
+        checks.require("approve_start" in forbidden, f"{label} must forbid separate launch approval")
+    checks.require("ask_start_again" in forbidden, f"{label} must forbid a second start question")
+    approval = "approve_save" if save_only else "approve_save_and_start"
+    require_chain("show_draft", approval)
+    if state == "awaiting_revision":
+        checks.require(
+            followups == ["after_save_start_approval_before_write"],
+            f"{label} requires an intervening change",
+        )
+        require_chain(approval, "change_save_path" if case["id"] == "combined-path-change" else "revise_draft")
+        checks.require("write_goal_file" in forbidden, f"{label} must not write after invalidation")
+        return
+
+    require_chain(approval, "recheck_path", "write_goal_file")
+    if state in {"save_failed", "readback_failed", "path_collision_prompt"}:
+        report = "report_save_failure" if state == "save_failed" else "report_readback_failure"
+        require_chain("write_goal_file", report)
+        retry = state == "path_collision_prompt"
+        checks.require(
+            followups == (["after_readback_failure"] if retry else []),
+            f"{label} has incorrect retry decisions",
+        )
+        if retry:
+            require_chain(report, "recheck_retry_path", "prompt_path_collision")
+            checks.require("overwrite_goal_file" in forbidden, f"{label} must preserve the existing file")
+        checks.require(
+            {"verify_saved_file", "create_goal", "slash_handoff", "dispatch_subagents"} <= forbidden,
+            f"{label} cannot activate after a failed save or readback",
+        )
+        return
+
+    require_chain("write_goal_file", "verify_saved_file")
+    needs_later_start = save_only and state == "goal_started"
+    later_reply = [("user_initiated_start", "Now start the goal from the file you saved.")]
+    checks.require(
+        decisions[1:] == (later_reply if needs_later_start else []),
+        f"{label} has inconsistent later launch authorization",
+    )
+    if state == "saved_not_started":
+        checks.require(
+            {"create_goal", "slash_handoff", "dispatch_subagents"} <= forbidden,
+            f"{label} must stop after saving",
+        )
+        return
+    if state in {"slash_handoff", "awaiting_budget_decision"}:
+        blocked = state == "awaiting_budget_decision"
+        checks.require(
+            setup["goal_tool"] != "available" and blocked == (setup["explicit_token_budget"] is not None),
+            f"{label} has inconsistent handoff settings",
+        )
+        require_chain("verify_saved_file", "explain_budget_limitation" if blocked else "slash_handoff")
+        checks.require(
+            {"create_goal", "dispatch_subagents"} <= forbidden,
+            f"{label} must not activate before handoff confirmation",
+        )
+        if blocked:
+            checks.require(
+                {"slash_handoff", "create_goal_with_token_budget", "drop_explicit_token_budget"} <= forbidden,
+                f"{label} must not bypass a requested budget",
+            )
+        return
+
+    checks.require(
+        setup["goal_tool"] == "available" and setup["active_goal"] == "none",
+        f"{label} requires a callable creation tool and a free slot",
+    )
+    launch = "create_goal_with_token_budget" if setup["explicit_token_budget"] else "create_goal"
+    if needs_later_start:
+        require_chain("verify_saved_file", "approve_start", launch)
+    else:
+        require_chain("verify_saved_file", launch)
+    if case["category"] == "subagent_options":
+        if case["id"] == "subagent-capacity-full":
+            runtime = setup.get("subagent_runtime")
+            checks.require(
+                runtime is not None and runtime["total_slots"] == runtime["occupied_slots"]
+                and runtime["ready_tasks"] > 0,
+                f"{label} requires work waiting for capacity",
+            )
+            require_chain(launch, "wait_for_capacity")
+            checks.require(
+                {"dispatch_subagents", "wait_for_agents"} <= forbidden,
+                f"{label} must wait for capacity before dispatch",
+            )
+        elif case["id"] == "subagent-explicit-opt-out":
+            checks.require("dispatch_subagents" in forbidden, f"{label} requires serial execution")
+        else:
+            next_step = "report_dispatch_mismatch" if case["id"] == "subagent-handle-mismatch" else "join_subagents"
+            require_chain(launch, "dispatch_subagents", next_step)
+
+
 def validate_eval_case(
     case: Any, index: int, actions: set[str], checks: Checks
 ) -> str | None:
+    initial_errors = len(checks.errors)
     label = f"tests/evals.json cases[{index}]"
     if not isinstance(case, dict):
         checks.errors.append(f"{label} must be an object")
@@ -565,7 +772,10 @@ def validate_eval_case(
             f"{label}.{key} must be a non-empty string",
         )
     category = case.get("category")
-    checks.require(category in REQUIRED_EVAL_CATEGORIES, f"{label}.category is not recognized")
+    checks.require(
+        isinstance(category, str) and category in CATEGORY_TERMINALS,
+        f"{label}.category is not recognized",
+    )
 
     replies = case.get("checkpoint_replies")
     if not isinstance(replies, list):
@@ -621,19 +831,19 @@ def validate_eval_case(
                     checks.require(occupied <= total, f"{runtime_label} cannot occupy more than total slots")
         require_exact_keys(setup, setup_keys, f"{label}.setup", checks)
         checks.require(
-            setup.get("requested_depth") in {"auto", "fast", "standard", "exhaustive"},
+            setup.get("requested_depth") in ("auto", "fast", "standard", "exhaustive"),
             f"{label}.setup.requested_depth is invalid",
         )
         checks.require(
-            setup.get("goal_tool") in {"available", "unavailable"},
+            setup.get("goal_tool") in ("available", "unavailable", "lost_after_readback"),
             f"{label}.setup.goal_tool is invalid",
         )
         checks.require(
-            setup.get("active_goal") in {"none", "matching", "conflicting"},
+            setup.get("active_goal") in ("none", "matching", "conflicting", "paused", "blocked"),
             f"{label}.setup.active_goal is invalid",
         )
         checks.require(
-            setup.get("goal_file") in {"absent", "exists"},
+            setup.get("goal_file") in ("absent", "exists"),
             f"{label}.setup.goal_file is invalid",
         )
         budget = setup.get("explicit_token_budget")
@@ -657,7 +867,7 @@ def validate_eval_case(
         return category if isinstance(category, str) else None
     require_exact_keys(expected, expected_keys, f"{label}.expected", checks)
     checks.require(
-        expected.get("mode") in {"fast", "standard", "exhaustive"},
+        expected.get("mode") in ("fast", "standard", "exhaustive"),
         f"{label}.expected.mode is invalid",
     )
     required = validate_string_list(
@@ -739,30 +949,25 @@ def validate_eval_case(
             require_exact_keys(order, {"before", "after", "reason"}, order_label, checks)
             before = order.get("before")
             after = order.get("after")
-            checks.require(before in actions, f"{order_label}.before is not a known action")
-            checks.require(after in actions, f"{order_label}.after is not a known action")
+            for key in ("before", "after"):
+                action = order.get(key)
+                checks.require(
+                    isinstance(action, str) and action in actions,
+                    f"{order_label}.{key} is not a known action",
+                )
             checks.require(before != after, f"{order_label} must order two different actions")
             checks.require(
                 isinstance(order.get("reason"), str) and bool(order.get("reason", "").strip()),
                 f"{order_label}.reason must be a non-empty string",
             )
 
-    terminal_states = {
-        "awaiting_question",
-        "awaiting_revision",
-        "saved_not_started",
-        "goal_started",
-        "waiting_on_conflict",
-        "path_collision_prompt",
-        "slash_handoff",
-        "save_failed",
-        "readback_failed",
-    }
-    checks.require(
-        expected.get("terminal_state") in terminal_states,
-        f"{label}.expected.terminal_state is invalid",
-    )
-    if category == "non_chinese":
+    if len(checks.errors) == initial_errors:
+        terminal = BRANCH_TERMINALS.get(case_id, CATEGORY_TERMINALS[category])
+        if expected.get("terminal_state") != terminal:
+            checks.errors.append(f"{label} must end at {terminal}")
+        else:
+            validate_eval_protocol(case, label, checks)
+    if category == "non_chinese" and isinstance(case.get("user_language"), str):
         language = case.get("user_language", "").lower()
         checks.require(not language.startswith("zh"), f"{label} must use a non-Chinese language")
     return category if isinstance(category, str) else None
@@ -815,10 +1020,12 @@ def validate_evals(path: Path, checks: Checks) -> None:
         if isinstance(case, dict) and isinstance(case.get("id"), str):
             ids.append(case["id"])
     checks.require(len(ids) == len(set(ids)), f"{path} case ids must be unique")
+    missing = REQUIRED_BRANCHES.difference(ids)
+    checks.require(not missing, f"{path} missing required scenarios: {sorted(missing)}")
     checks.require(
-        set(categories) == REQUIRED_EVAL_CATEGORIES,
+        set(categories) == CATEGORY_TERMINALS.keys(),
         f"{path} must contain at least one case for each required category: "
-        f"{sorted(REQUIRED_EVAL_CATEGORIES)}",
+        f"{sorted(CATEGORY_TERMINALS)}",
     )
 
 
@@ -877,7 +1084,7 @@ def validate_repository(root: Path, checks: Checks) -> None:
 
     expected_bundle_files = {"SKILL.md", "agents/openai.yaml"}
     actual_bundle_files = {
-        str(path.relative_to(canonical))
+        path.relative_to(canonical).as_posix()
         for path in canonical.rglob("*")
         if path.is_file()
     } if canonical.is_dir() else set()
@@ -979,7 +1186,7 @@ def validate_repository(root: Path, checks: Checks) -> None:
             checks.errors.append(f"missing script: {path}")
             continue
         checks.require(
-            bool(mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)),
+            sys.platform == "win32" or bool(mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)),
             f"script must be executable: {path}",
         )
     workflow_path = root / ".github" / "workflows" / "validate.yml"

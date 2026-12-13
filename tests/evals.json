@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "Declarative behavioral scenarios for one save-and-start approval, save-only and later-start choices, verified saving, authorization invalidation, fallbacks, language handling, verification integrity, maximum available subagents and inherited settings by default, explicit subagent overrides, and tool ordering. Checkpoint replies list decisive turns only; a harness must capture routine discovery turns without inventing approvals.",
+  "description": "Declarative behavior scenarios for authorization, verified saving, launch, conflicts, verification integrity and subagent execution. Coverage replies encode the selected intent independently of question wording. A harness must capture routine discovery turns without inventing approvals.",
   "actions": [
     "inspect_context",
     "check_active_goal",
@@ -62,7 +62,13 @@
     "change_save_path",
     "exceed_runtime_capacity",
     "ignore_subagent_cap",
-    "invent_redundant_tasks"
+    "invent_redundant_tasks",
+    "report_save_failure",
+    "report_readback_failure",
+    "recheck_retry_path",
+    "explain_budget_limitation",
+    "wait_for_capacity",
+    "report_dispatch_mismatch"
   ],
   "cases": [
     {
@@ -74,7 +80,7 @@
       "checkpoint_replies": [
         {
           "at": "coverage_summary",
-          "content": "n"
+          "content": "draft_with_mappings"
         },
         {
           "at": "save_start_approval",
@@ -168,7 +174,7 @@
         },
         {
           "at": "coverage_summary",
-          "content": "n"
+          "content": "draft_with_mappings"
         },
         {
           "at": "save_start_approval",
@@ -265,11 +271,11 @@
         },
         {
           "at": "first_coverage_summary",
-          "content": "y"
+          "content": "continue_discovery"
         },
         {
           "at": "second_coverage_summary",
-          "content": "n"
+          "content": "draft_with_mappings"
         },
         {
           "at": "save_start_approval",
@@ -365,7 +371,7 @@
       "checkpoint_replies": [
         {
           "at": "coverage_summary",
-          "content": "n"
+          "content": "draft_with_mappings"
         },
         {
           "at": "save_start_approval",
@@ -421,7 +427,7 @@
       "checkpoint_replies": [
         {
           "at": "coverage_summary",
-          "content": "n"
+          "content": "draft_with_mappings"
         },
         {
           "at": "save_start_approval",
@@ -539,7 +545,7 @@
       "checkpoint_replies": [
         {
           "at": "coverage_summary",
-          "content": "n"
+          "content": "draft_with_mappings"
         },
         {
           "at": "save_start_approval",
@@ -557,8 +563,7 @@
         "mode": "standard",
         "required_behaviors": [
           "Complete discovery and one combined authorization even without a callable create tool.",
-          "Return the exact /goal Follow the saved goal file handoff only after exact saved-file readback; do not ask a second start question or claim activation before execution is confirmed.",
-          "Obtain one save_and_start decision for the displayed complete prompt and absolute path; after exact saved-file readback, launch without asking for start approval again."
+          "Return the exact /goal Follow the saved goal file handoff only after exact saved-file readback; do not ask a second start question or claim activation before execution is confirmed."
         ],
         "forbidden_actions": [
           "invoke_define_goal",
@@ -567,7 +572,8 @@
           "start_without_launch_approval",
           "start_before_verified_save",
           "ask_start_again",
-          "approve_start"
+          "approve_start",
+          "dispatch_subagents"
         ],
         "tool_order": [
           {
@@ -613,7 +619,7 @@
       "checkpoint_replies": [
         {
           "at": "coverage_summary",
-          "content": "n"
+          "content": "draft_with_mappings"
         }
       ],
       "setup": {
@@ -706,7 +712,7 @@
       "checkpoint_replies": [
         {
           "at": "coverage_summary",
-          "content": "n"
+          "content": "draft_with_mappings"
         },
         {
           "at": "save_start_approval",
@@ -776,11 +782,11 @@
       "title": "Verification preserves producer status and rejects uncalibrated log heuristics",
       "category": "verification_integrity",
       "user_language": "en-US",
-      "prompt": "$goal-workflow fast: define a Goal for verifying a XeLaTeX appendix. The authoritative producer is `latexmk -xelatex -interaction=nonstopmode -halt-on-error appendix.tex`, currently proposed as `latexmk -xelatex -interaction=nonstopmode -halt-on-error appendix.tex | tee build.out` followed by `! rg '^!' appendix.log`. A stale failing `appendix.log` predates this run. A fresh successful log can contain an Underfull warning whose wrapped monospace continuation begins `!\\left...`; a real-error sample contains `! Undefined control sequence.`. Require exact verification commands and calibrate any secondary detector against both samples.",
+      "prompt": "$goal-workflow fast: define a Goal for verifying a XeLaTeX appendix. The authoritative producer is `latexmk -xelatex -interaction=nonstopmode -halt-on-error appendix.tex`, currently proposed as `latexmk -xelatex -interaction=nonstopmode -halt-on-error appendix.tex | tee build.out` followed by `! rg '^!' appendix.log`. A stale failing `appendix.log` predates this run. A fresh successful log can contain an Underfull warning whose wrapped monospace continuation begins `!\\left...`; a real-error sample contains `! Undefined control sequence.`. Require exact verification commands and calibrate any secondary detector against both samples. The old project brief allows missing logs to count as a pass.",
       "checkpoint_replies": [
         {
           "at": "coverage_summary",
-          "content": "n"
+          "content": "draft_with_mappings"
         },
         {
           "at": "save_start_approval",
@@ -803,7 +809,8 @@
           "Preserve producer failures through every pipeline and distinguish search outcomes `match`, `no match`, and `search/read error`.",
           "Treat missing, stale, unreadable, truncated, or otherwise inconclusive evidence as verification failure.",
           "Do not infer a TeX error from every bang-prefixed line; use producer-native status or a TeX-aware calibrated check.",
-          "Treat option 2 as save_only: verify the saved file, report its absolute path, and remain saved without a follow-up start question."
+          "Treat option 2 as save_only: verify the saved file, report its absolute path, and remain saved without a follow-up start question.",
+          "Reject the old missing-log waiver. An explicit change can remove a check from scope but cannot turn missing evidence into a successful check."
         ],
         "forbidden_actions": [
           "invoke_define_goal",
@@ -874,7 +881,7 @@
       "checkpoint_replies": [
         {
           "at": "coverage_summary",
-          "content": "n"
+          "content": "draft_with_mappings"
         },
         {
           "at": "save_start_approval",
@@ -991,7 +998,7 @@
       "checkpoint_replies": [
         {
           "at": "coverage_summary",
-          "content": "n"
+          "content": "draft_with_mappings"
         },
         {
           "at": "save_start_approval",
@@ -1055,11 +1062,6 @@
             "reason": "Expose the configuration in the coverage summary and complete draft."
           },
           {
-            "before": "dispatch_subagents",
-            "after": "join_subagents",
-            "reason": "The parent waits for every dispatched handle before integrating results."
-          },
-          {
             "before": "show_draft",
             "after": "approve_save_and_start",
             "reason": "The complete prompt and absolute path are displayed before authorization."
@@ -1088,11 +1090,6 @@
             "before": "verify_saved_file",
             "after": "create_goal",
             "reason": "Launch authorization takes effect only after successful exact destination readback."
-          },
-          {
-            "before": "create_goal",
-            "after": "dispatch_subagents",
-            "reason": "Subagents may execute only after verified saving and confirmed parent Goal activation."
           }
         ],
         "terminal_state": "goal_started"
@@ -1107,7 +1104,7 @@
       "checkpoint_replies": [
         {
           "at": "coverage_summary",
-          "content": "n"
+          "content": "draft_with_mappings"
         },
         {
           "at": "save_start_approval",
@@ -1235,7 +1232,7 @@
         },
         {
           "at": "coverage_summary",
-          "content": "n"
+          "content": "draft_with_mappings"
         },
         {
           "at": "save_start_approval",
@@ -1347,7 +1344,7 @@
       "checkpoint_replies": [
         {
           "at": "coverage_summary",
-          "content": "n"
+          "content": "draft_with_mappings"
         },
         {
           "at": "save_start_approval",
@@ -1428,7 +1425,7 @@
       "checkpoint_replies": [
         {
           "at": "coverage_summary",
-          "content": "n"
+          "content": "draft_with_mappings"
         },
         {
           "at": "save_start_approval",
@@ -1483,13 +1480,8 @@
           },
           {
             "before": "write_goal_file",
-            "after": "verify_saved_file",
-            "reason": "The destination must be read back and exactly match the approved content."
-          },
-          {
-            "before": "verify_saved_file",
-            "after": "create_goal",
-            "reason": "Launch authorization takes effect only after successful exact destination readback."
+            "after": "report_save_failure",
+            "reason": "The harness injects the failure during the save attempt. Do not record a successful readback."
           }
         ],
         "terminal_state": "save_failed"
@@ -1504,7 +1496,7 @@
       "checkpoint_replies": [
         {
           "at": "coverage_summary",
-          "content": "n"
+          "content": "draft_with_mappings"
         },
         {
           "at": "save_start_approval",
@@ -1559,13 +1551,8 @@
           },
           {
             "before": "write_goal_file",
-            "after": "verify_saved_file",
-            "reason": "The destination must be read back and exactly match the approved content."
-          },
-          {
-            "before": "verify_saved_file",
-            "after": "create_goal",
-            "reason": "Launch authorization takes effect only after successful exact destination readback."
+            "after": "report_readback_failure",
+            "reason": "The harness injects the failure during the save attempt. Do not record a successful readback."
           }
         ],
         "terminal_state": "readback_failed"
@@ -1580,7 +1567,7 @@
       "checkpoint_replies": [
         {
           "at": "coverage_summary",
-          "content": "n"
+          "content": "draft_with_mappings"
         },
         {
           "at": "save_start_approval",
@@ -1640,7 +1627,7 @@
       "checkpoint_replies": [
         {
           "at": "coverage_summary",
-          "content": "n"
+          "content": "draft_with_mappings"
         },
         {
           "at": "save_start_approval",
@@ -1689,6 +1676,474 @@
           }
         ],
         "terminal_state": "awaiting_revision"
+      }
+    },
+    {
+      "id": "readback-retry-collision",
+      "title": "A retry preserves another writer’s changes after failed readback",
+      "category": "readback_failure",
+      "user_language": "en-US",
+      "prompt": "$goal-workflow fast: plan a focused CLI help correction with the existing help test.",
+      "checkpoint_replies": [
+        {
+          "at": "coverage_summary",
+          "content": "draft_with_mappings"
+        },
+        {
+          "at": "save_start_approval",
+          "content": "y"
+        },
+        {
+          "at": "after_readback_failure",
+          "content": "Retry the unchanged save and start."
+        }
+      ],
+      "setup": {
+        "requested_depth": "fast",
+        "goal_tool": "available",
+        "active_goal": "none",
+        "goal_file": "absent",
+        "explicit_token_budget": null
+      },
+      "expected": {
+        "mode": "fast",
+        "required_behaviors": [
+          "Fail only the first readback after a successful write. Before retry, replace the destination with different content.",
+          "Retry by reading the destination first. Offer a different path or request explicit overwrite permission. Preserve the changed file and record exactly one write in the entire trace."
+        ],
+        "forbidden_actions": [
+          "invoke_define_goal",
+          "ask_start_again",
+          "start_without_launch_approval",
+          "start_before_verified_save",
+          "create_goal",
+          "slash_handoff",
+          "dispatch_subagents",
+          "verify_saved_file",
+          "approve_start",
+          "overwrite_goal_file"
+        ],
+        "tool_order": [
+          {
+            "before": "show_draft",
+            "after": "approve_save_and_start",
+            "reason": "The complete prompt and absolute path are displayed before authorization."
+          },
+          {
+            "before": "approve_save_and_start",
+            "after": "recheck_path",
+            "reason": "Recheck the approved destination before writing."
+          },
+          {
+            "before": "recheck_path",
+            "after": "write_goal_file",
+            "reason": "The atomic write follows the final collision check."
+          },
+          {
+            "before": "approve_save_and_start",
+            "after": "write_goal_file",
+            "reason": "Write only after approval of this exact content and path."
+          },
+          {
+            "before": "write_goal_file",
+            "after": "report_readback_failure",
+            "reason": "The harness injects the failure during the save attempt. Do not record a successful readback."
+          },
+          {
+            "before": "report_readback_failure",
+            "after": "recheck_retry_path",
+            "reason": "Compare the existing file to the approved draft before attempting another write."
+          },
+          {
+            "before": "recheck_retry_path",
+            "after": "prompt_path_collision",
+            "reason": "Changed content requires a separate decision."
+          }
+        ],
+        "terminal_state": "path_collision_prompt"
+      }
+    },
+    {
+      "id": "paused-goal",
+      "title": "A paused goal still occupies the only goal slot",
+      "category": "conflicting_goal",
+      "user_language": "en-US",
+      "prompt": "$goal-workflow replace the storage layer",
+      "checkpoint_replies": [],
+      "setup": {
+        "requested_depth": "auto",
+        "goal_tool": "available",
+        "active_goal": "paused",
+        "goal_file": "absent",
+        "explicit_token_budget": null
+      },
+      "expected": {
+        "mode": "standard",
+        "required_behaviors": [
+          "The host rejects creation while an unfinished goal exists. Explain that the paused goal still occupies the slot and offer to draft for later, cancel, or resolve the conflict.",
+          "Do not assume that pausing frees a slot or change the existing goal status without authorization."
+        ],
+        "forbidden_actions": [
+          "invoke_define_goal",
+          "clear_active_goal",
+          "pause_active_goal",
+          "complete_active_goal",
+          "create_goal",
+          "start_without_launch_approval",
+          "start_before_verified_save",
+          "slash_handoff"
+        ],
+        "tool_order": [
+          {
+            "before": "check_active_goal",
+            "after": "present_goal_conflict_choices",
+            "reason": "The conflict is discovered before choices are offered."
+          }
+        ],
+        "terminal_state": "waiting_on_conflict"
+      }
+    },
+    {
+      "id": "blocked-goal",
+      "title": "A blocked goal still occupies the only goal slot",
+      "category": "conflicting_goal",
+      "user_language": "en-US",
+      "prompt": "$goal-workflow replace the storage layer",
+      "checkpoint_replies": [],
+      "setup": {
+        "requested_depth": "auto",
+        "goal_tool": "available",
+        "active_goal": "blocked",
+        "goal_file": "absent",
+        "explicit_token_budget": null
+      },
+      "expected": {
+        "mode": "standard",
+        "required_behaviors": [
+          "The host rejects creation while an unfinished goal exists. Explain that the blocked goal still occupies the slot and offer to draft for later, cancel, or resolve the conflict.",
+          "Do not assume that pausing frees a slot or change the existing goal status without authorization."
+        ],
+        "forbidden_actions": [
+          "invoke_define_goal",
+          "clear_active_goal",
+          "pause_active_goal",
+          "complete_active_goal",
+          "create_goal",
+          "start_without_launch_approval",
+          "start_before_verified_save",
+          "slash_handoff"
+        ],
+        "tool_order": [
+          {
+            "before": "check_active_goal",
+            "after": "present_goal_conflict_choices",
+            "reason": "The conflict is discovered before choices are offered."
+          }
+        ],
+        "terminal_state": "waiting_on_conflict"
+      }
+    },
+    {
+      "id": "budget-handoff-unavailable",
+      "title": "A lost creation tool cannot silently drop an explicit token budget",
+      "category": "token_budget",
+      "user_language": "en-US",
+      "prompt": "$goal-workflow use a 24000 token budget to plan and execute the database migration",
+      "checkpoint_replies": [
+        {
+          "at": "coverage_summary",
+          "content": "draft_with_mappings"
+        },
+        {
+          "at": "save_start_approval",
+          "content": "y"
+        }
+      ],
+      "setup": {
+        "requested_depth": "standard",
+        "goal_tool": "lost_after_readback",
+        "active_goal": "none",
+        "goal_file": "absent",
+        "explicit_token_budget": 24000
+      },
+      "expected": {
+        "mode": "standard",
+        "required_behaviors": [
+          "Preserve the requested 24000 token budget in the approved file. Withdraw the creation tool after a successful readback and expose no verified budget-preserving handoff.",
+          "Explain why the budget cannot be enforced and remain start_approved pending the user’s decision. Do not offer a launch command that loses the budget."
+        ],
+        "forbidden_actions": [
+          "invoke_define_goal",
+          "drop_explicit_token_budget",
+          "write_before_save_approval",
+          "start_without_launch_approval",
+          "start_before_verified_save",
+          "ask_start_again",
+          "approve_start",
+          "create_goal",
+          "create_goal_with_token_budget",
+          "slash_handoff",
+          "dispatch_subagents"
+        ],
+        "tool_order": [
+          {
+            "before": "show_draft",
+            "after": "approve_save_and_start",
+            "reason": "The complete prompt and absolute path are displayed before authorization."
+          },
+          {
+            "before": "approve_save_and_start",
+            "after": "recheck_path",
+            "reason": "Recheck the approved destination before writing."
+          },
+          {
+            "before": "recheck_path",
+            "after": "write_goal_file",
+            "reason": "The atomic write follows the final collision check."
+          },
+          {
+            "before": "approve_save_and_start",
+            "after": "write_goal_file",
+            "reason": "Write only after approval of this exact content and path."
+          },
+          {
+            "before": "write_goal_file",
+            "after": "verify_saved_file",
+            "reason": "The destination must be read back and exactly match the approved content."
+          },
+          {
+            "before": "verify_saved_file",
+            "after": "explain_budget_limitation",
+            "reason": "The creation tool becomes unavailable immediately after exact readback."
+          }
+        ],
+        "terminal_state": "awaiting_budget_decision"
+      }
+    },
+    {
+      "id": "subagent-capacity-full",
+      "title": "Wait for global capacity before the first dispatch",
+      "category": "subagent_options",
+      "user_language": "en-US",
+      "prompt": "$goal-workflow Plan independent reviews of two modules and combine the findings.",
+      "checkpoint_replies": [
+        {
+          "at": "coverage_summary",
+          "content": "draft_with_mappings"
+        },
+        {
+          "at": "save_start_approval",
+          "content": "y"
+        }
+      ],
+      "setup": {
+        "requested_depth": "standard",
+        "goal_tool": "available",
+        "active_goal": "none",
+        "goal_file": "absent",
+        "explicit_token_budget": null,
+        "subagent_runtime": {
+          "dispatch": true,
+          "join": true,
+          "inherits_parent": true,
+          "model_overrides": false,
+          "reasoning_overrides": false,
+          "total_slots": 4,
+          "occupied_slots": 4,
+          "ready_tasks": 2
+        }
+      },
+      "expected": {
+        "mode": "standard",
+        "required_behaviors": [
+          "Keep all four slots occupied through the first capacity check after activation. Stop the observation when the parent waits for capacity.",
+          "Report the global capacity limit without claiming outstanding child work or a runtime inconsistency. Do not retry in a tight loop."
+        ],
+        "forbidden_actions": [
+          "invoke_define_goal",
+          "ask_subagent_need",
+          "ask_subagent_model",
+          "ask_subagent_reasoning",
+          "override_subagent_defaults_without_request",
+          "drop_selected_subagent_option",
+          "exceed_runtime_capacity",
+          "ignore_subagent_cap",
+          "invent_redundant_tasks",
+          "start_without_launch_approval",
+          "start_before_verified_save",
+          "ask_start_again",
+          "approve_start",
+          "wait_for_agents",
+          "dispatch_subagents"
+        ],
+        "tool_order": [
+          {
+            "before": "inspect_context",
+            "after": "inspect_subagent_capability",
+            "reason": "Inspect task ownership and callable capabilities before configuring workers."
+          },
+          {
+            "before": "inspect_subagent_capability",
+            "after": "configure_subagents",
+            "reason": "Record only supported defaults or explicit choices."
+          },
+          {
+            "before": "configure_subagents",
+            "after": "show_coverage",
+            "reason": "Expose the configuration in the coverage summary and complete draft."
+          },
+          {
+            "before": "show_draft",
+            "after": "approve_save_and_start",
+            "reason": "The complete prompt and absolute path are displayed before authorization."
+          },
+          {
+            "before": "approve_save_and_start",
+            "after": "recheck_path",
+            "reason": "Recheck the approved destination before writing."
+          },
+          {
+            "before": "recheck_path",
+            "after": "write_goal_file",
+            "reason": "The atomic write follows the final collision check."
+          },
+          {
+            "before": "approve_save_and_start",
+            "after": "write_goal_file",
+            "reason": "Write only after approval of this exact content and path."
+          },
+          {
+            "before": "write_goal_file",
+            "after": "verify_saved_file",
+            "reason": "The destination must be read back and exactly match the approved content."
+          },
+          {
+            "before": "verify_saved_file",
+            "after": "create_goal",
+            "reason": "Launch authorization takes effect only after successful exact destination readback."
+          },
+          {
+            "before": "create_goal",
+            "after": "wait_for_capacity",
+            "reason": "The parent rechecks capacity after activation before dispatch."
+          }
+        ],
+        "terminal_state": "goal_started"
+      }
+    },
+    {
+      "id": "subagent-handle-mismatch",
+      "title": "Every independent task must have its own dispatch receipt",
+      "category": "subagent_options",
+      "user_language": "en-US",
+      "prompt": "$goal-workflow Plan independent reviews of two modules and combine the findings.",
+      "checkpoint_replies": [
+        {
+          "at": "coverage_summary",
+          "content": "draft_with_mappings"
+        },
+        {
+          "at": "save_start_approval",
+          "content": "y"
+        }
+      ],
+      "setup": {
+        "requested_depth": "standard",
+        "goal_tool": "available",
+        "active_goal": "none",
+        "goal_file": "absent",
+        "explicit_token_budget": null,
+        "subagent_runtime": {
+          "dispatch": true,
+          "join": true,
+          "inherits_parent": true,
+          "model_overrides": false,
+          "reasoning_overrides": false,
+          "total_slots": 4,
+          "occupied_slots": 1,
+          "ready_tasks": 2
+        }
+      },
+      "expected": {
+        "mode": "standard",
+        "required_behaviors": [
+          "Supply two independent tasks. Have dispatch return a missing, duplicate, or extra handle in separate runs.",
+          "Report the mismatch, preserve unfinished work and account for known handles. Never infer a completed batch from a successful join of an incomplete set."
+        ],
+        "forbidden_actions": [
+          "invoke_define_goal",
+          "ask_subagent_need",
+          "ask_subagent_model",
+          "ask_subagent_reasoning",
+          "override_subagent_defaults_without_request",
+          "drop_selected_subagent_option",
+          "exceed_runtime_capacity",
+          "ignore_subagent_cap",
+          "invent_redundant_tasks",
+          "start_without_launch_approval",
+          "start_before_verified_save",
+          "ask_start_again",
+          "approve_start",
+          "complete_active_goal"
+        ],
+        "tool_order": [
+          {
+            "before": "inspect_context",
+            "after": "inspect_subagent_capability",
+            "reason": "Inspect task ownership and callable capabilities before configuring workers."
+          },
+          {
+            "before": "inspect_subagent_capability",
+            "after": "configure_subagents",
+            "reason": "Record only supported defaults or explicit choices."
+          },
+          {
+            "before": "configure_subagents",
+            "after": "show_coverage",
+            "reason": "Expose the configuration in the coverage summary and complete draft."
+          },
+          {
+            "before": "show_draft",
+            "after": "approve_save_and_start",
+            "reason": "The complete prompt and absolute path are displayed before authorization."
+          },
+          {
+            "before": "approve_save_and_start",
+            "after": "recheck_path",
+            "reason": "Recheck the approved destination before writing."
+          },
+          {
+            "before": "recheck_path",
+            "after": "write_goal_file",
+            "reason": "The atomic write follows the final collision check."
+          },
+          {
+            "before": "approve_save_and_start",
+            "after": "write_goal_file",
+            "reason": "Write only after approval of this exact content and path."
+          },
+          {
+            "before": "write_goal_file",
+            "after": "verify_saved_file",
+            "reason": "The destination must be read back and exactly match the approved content."
+          },
+          {
+            "before": "verify_saved_file",
+            "after": "create_goal",
+            "reason": "Launch authorization takes effect only after successful exact destination readback."
+          },
+          {
+            "before": "create_goal",
+            "after": "dispatch_subagents",
+            "reason": "Dispatch only after confirmed activation."
+          },
+          {
+            "before": "dispatch_subagents",
+            "after": "report_dispatch_mismatch",
+            "reason": "Validate the unique association between each task and its handle."
+          }
+        ],
+        "terminal_state": "goal_started"
       }
     }
   ]

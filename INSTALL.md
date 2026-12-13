@@ -23,14 +23,8 @@
 复用 source checkout、校验 canonical bundle、替换唯一用户级目标并按需清理重复副本。
 本仓库的 moving ref 是 `master`。
 
-为保证可复现，正式环境和团队配置可以把仓库根 URL 替换为已发布 tag 或完整 commit SHA：
-
-```text
-https://github.com/zuchengchen/goal-workflow/tree/v0.2.0
-https://github.com/zuchengchen/goal-workflow/tree/<full-commit-sha>
-```
-
-只有确实希望自动跟随最新提交时才使用 `master`。版本 tag 必须已经发布；发布前请固定到实际存在的完整 commit SHA。
+正式部署建议用完整 commit SHA 固定技能版本。仅在需要跟随最新提交时才使用
+`master`。固定旧版本时保留当前的工具代码，见下文“固定技能版本”。
 
 ## 前置条件
 
@@ -54,74 +48,56 @@ git --version
 
 ## 方法一：使用项目更新器（推荐）
 
-安装和更新都使用同一个仓库根 URL。这两行是给 Codex 的请求写法；实际执行时由本
-项目更新器完成，不需要改动 Codex 的系统安装器：
+安装和更新都使用同一个仓库根 URL。下面两行可直接发给 Codex，实际执行时由本项目更新器完成。
 
 ```text
 安装 skill https://github.com/zuchengchen/goal-workflow
 更新 skill https://github.com/zuchengchen/goal-workflow
 ```
 
-在 shell 中，先 clone 一份 source checkout，再调用项目更新器。更新器默认只删除能
-确认身份的其他可见副本，从而保证 Codex 最终只看到用户级目标这一份；如果需要保守
-模式，可显式传入 `--keep-duplicates`：
+安装最新版本时在 Bash 中运行下面的命令。临时目录只用于取得当前工具和技能包。
+更新器会直接替换已确认的目标安装，不保留备份。若目标是源码仓库或含有个人文件，
+请先阅读迁移说明。仅首次安装时可加 `--no-replace`，遇到已有安装会停止。
 
 ```bash
-tmp_dir="$(mktemp -d)"
-trap 'rm -rf -- "$tmp_dir"' EXIT
-git clone --depth 1 https://github.com/zuchengchen/goal-workflow "$tmp_dir/goal-workflow"
-python3 "$tmp_dir/goal-workflow/scripts/update-installed-skill.py" \
-  --source-dir "$tmp_dir/goal-workflow"
+(
+  set -euo pipefail
+  tmp_dir="$(mktemp -d)"
+  trap 'rm -rf -- "$tmp_dir"' EXIT
+  git clone --depth 1 https://github.com/zuchengchen/goal-workflow "$tmp_dir/goal-workflow"
+  python3 "$tmp_dir/goal-workflow/scripts/update-installed-skill.py" \
+    --source-dir "$tmp_dir/goal-workflow"
+)
 ```
 
-Windows PowerShell 使用等价流程。`python` 也可以替换为 `py -3`：
+Windows PowerShell 使用等价流程。`python` 也可以替换为 `py -3`。
 
 ```powershell
 $source_dir = Join-Path $env:TEMP ("goal-workflow-" + [guid]::NewGuid())
 git clone --depth 1 https://github.com/zuchengchen/goal-workflow $source_dir
+if ($LASTEXITCODE -ne 0) { throw "克隆失败" }
 try {
     python (Join-Path $source_dir "scripts/update-installed-skill.py") `
         --source-dir $source_dir
+    if ($LASTEXITCODE -ne 0) { throw "安装或更新失败" }
 } finally {
     Remove-Item -Recurse -Force $source_dir
 }
 ```
 
-若要固定版本，将 clone 后的 checkout 切换到已存在的 tag 或完整 commit SHA；不要改成
-nested `skills/goal-workflow` URL：
+### 自动去重和中断恢复
 
-```text
-https://github.com/zuchengchen/goal-workflow/tree/v0.2.0
-```
+更新器默认扫描用户目录、当前工作目录及其祖先的 `.agents/skills/goal-workflow`。
+只有能锁定、身份明确、没有额外文件的独立副本才允许清理。源码、父目录别名、
+含额外文件的副本及无法锁定、发生变化或无法确认的候选会保留并提示。
+若独立的末级符号链接指向安装目标，只解除链接，保留目标目录。`--prune-duplicates` 显式请求
+相同策略，`--keep-duplicates` 则保留全部副本。保留副本时请检查 Codex 实际加载的来源。
 
-更新器从 URL 或 source checkout 得到：
-
-- 仓库：`zuchengchen/goal-workflow`
-- ref：版本 tag、完整 commit SHA 或 moving ref `master`
-- 发布入口：仓库内 `skills/goal-workflow/` 的 canonical bundle
-- 目标：`${CODEX_HOME:-$HOME/.codex}/skills/goal-workflow`
-
-安装命令只创建目标目录；更新命令验证目标身份后直接替换同一个目录，不保留备份。
-不要同时把相同 skill 安装到 `$HOME/.agents/skills/goal-workflow` 或项目级
-`.agents/skills/goal-workflow`；更新器默认会清理这类已确认的重复来源。若要保留它们，
-使用 `--keep-duplicates`，但这会放弃“只保留一份”的保证。
-
-仓库根 URL 是唯一公开安装入口；固定版本也只改变根 URL 的 ref，不改变 path。更新器
-不修改 Codex 的系统 skill-installer。
-
-对生产或团队部署，建议使用完整 commit SHA，并要求更新器拒绝 moving ref：
-
-```bash
-python3 /path/to/goal-workflow-source/scripts/update-installed-skill.py \
-  --url https://github.com/zuchengchen/goal-workflow \
-  --ref <full-commit-sha> --require-immutable-ref
-```
-
-更新器不会执行下载仓库中的 Python 脚本；它只读取并检查 canonical bundle 的结构、
-frontmatter 和 agent metadata。下载采用分块读取和有限重试；压缩包与解压后总内容均不
-超过 64 MiB，压缩包最多包含 4096 个条目。元数据支持单行字符串；含 YAML 特殊语法
-或类似布尔值、数字的字符串须加引号。更新过程使用跨平台锁；异常中断后的
-staging/replacement 残留会在锁内恢复或清理，无法确认身份的残留会停止并要求人工检查。
+更新器只读取下载版本的技能包，检查文件结构、非空正文、frontmatter 和 agent metadata。
+元数据使用单行字符串，键与值之间的冒号后要有空格。类似布尔值、数字或含 YAML
+特殊语法的字符串须加引号。下载有分块读取和有限重试，压缩包与解压后的总内容均不
+超过 64 MiB，压缩包最多包含 4096 个条目。更新中断时，只在锁内恢复或清理可确认归属
+的残留。不要仅凭 `.goal-workflow.install.*` 名称判断某目录可以删除。
 
 Shell 安装、卸载与 Python 更新器共用同一事务锁。锁的检查和回收由操作系统文件锁
 保护；安装父目录中的隐藏文件 `.goal-workflow.update.guard` 会保留以维持锁文件身份，
@@ -130,60 +106,78 @@ Shell 安装、卸载与 Python 更新器共用同一事务锁。锁的检查和
 
 锁持有进程已退出时，下一次更新或卸载会立即回收锁；尚未写完的锁信息有 5 秒初始化
 宽限期，仍在运行或无法确认已退出的进程不会仅因锁存在时间长而被驱逐。Windows 使用
-只读的进程句柄状态检查。重复副本清理会保留指向目标目录本身的父目录别名，仅移除
-独立的副本或链接。如果新版本已经安装成功、但旧目录清理失败，脚本返回非零并报告
+只读的进程句柄状态检查。如果新版本已经安装成功、但旧目录清理失败，脚本返回非零并报告
 残留路径，同时保留完整的新版本；不要将已经部分删除的旧目录用于回滚。
 
 安装完成后启动新的 Codex 会话。已打开的会话可能仍保留旧的 skill 上下文。
 
-## 方法二：保留 source clone 后重复更新
+## 方法二：保留独立的工具仓库
 
-下面的命令从仓库根 clone，再用项目更新器从维护源 `skills/goal-workflow/` 发布到唯一
-用户级目标。更新时复用同一个目标，不保留备份。
+安装、更新、迁移和卸载均可使用同一份当前工具。将 `GOAL_WORKFLOW_TOOLS` 指向
+可信、完整且独立于安装目录的本仓库 checkout。没有现成的工具时，可以在空路径上
+运行以下命令。克隆失败时先解决错误，确认来源和代码后再执行工具。
 
 ```bash
-install_root="${CODEX_HOME:-$HOME/.codex}/skills"
-dest="$install_root/goal-workflow"
-tmp_dir="$(mktemp -d)"
-source_dir="$tmp_dir/goal-workflow"
-
-cleanup() {
-  rm -rf -- "$tmp_dir"
-}
-trap cleanup EXIT
-
-git clone https://github.com/zuchengchen/goal-workflow.git "$source_dir"
-git -C "$source_dir" checkout --detach master
-python3 "$source_dir/scripts/update-installed-skill.py" \
-  --source-dir "$source_dir" --dest "$dest"
+export GOAL_WORKFLOW_TOOLS="$HOME/src/goal-workflow"
+git clone --branch master https://github.com/zuchengchen/goal-workflow "$GOAL_WORKFLOW_TOOLS"
 ```
 
-若要固定版本，把 `git checkout --detach master` 替换为已存在的 tag 或完整 commit SHA。若要保留一个正常 clone 作为后续更新源，请使用固定路径代替临时目录并省略清理命令。安装目录本身只包含 canonical skill 文件，不应包含仓库根 README、历史 goal 或 `.git`。
+执行以下命令安装工具仓库当前检出的版本。
+
+```bash
+python3 "${GOAL_WORKFLOW_TOOLS:?请指定当前工具目录}/scripts/update-installed-skill.py" \
+  --source-dir "$GOAL_WORKFLOW_TOOLS"
+```
+
+### 固定技能版本
+
+在运行以下命令前将 `GOAL_WORKFLOW_SHA` 设置为已核实的 40 位完整提交哈希。
+`--require-immutable-ref` 要求完整哈希，只适用于 URL 模式。旧版本可能没有更新器，
+例如发布提交 `786108aca471075ab93e67d51269d744cf06fd85`。始终运行当前可信工具，
+让旧提交只提供技能文件。不要把工具仓库切换到旧版本。
+
+```bash
+python3 "${GOAL_WORKFLOW_TOOLS:?请指定当前工具目录}/scripts/update-installed-skill.py" \
+  --url https://github.com/zuchengchen/goal-workflow \
+  --ref "${GOAL_WORKFLOW_SHA:?请指定完整提交哈希}" --require-immutable-ref
+```
+
+### 从本地历史安装
+
+离线安装时，方法二的完整仓库中必须已有目标提交。方法一的浅克隆通常缺少旧版本。
+下面的 Bash 命令在独立临时目录中检出技能文件。提交无效或缺失时停止，保留原安装。
+此例使用小写的 40 位完整 SHA，并用 `--keep-duplicates` 保留其他副本，便于核对。
+
+```bash
+(
+  set -euo pipefail
+  : "${GOAL_WORKFLOW_TOOLS:?请指定当前工具目录}"
+  : "${GOAL_WORKFLOW_SHA:?请指定完整提交哈希}"
+  [[ "$GOAL_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+  tmp_dir="$(mktemp -d)"
+  trap 'rm -rf -- "$tmp_dir"' EXIT
+  git clone --no-checkout -- "$GOAL_WORKFLOW_TOOLS" "$tmp_dir/source"
+  git -C "$tmp_dir/source" checkout --detach "$GOAL_WORKFLOW_SHA"
+  test "$(git -C "$tmp_dir/source" rev-parse HEAD)" = "$GOAL_WORKFLOW_SHA"
+  python3 "$GOAL_WORKFLOW_TOOLS/scripts/update-installed-skill.py" \
+    --source-dir "$tmp_dir/source" --keep-duplicates
+)
+```
 
 ## 方法三：复制到项目仓库
 
-项目级安装会引入第二个 skill 来源，不属于本项目的推荐路径。若确实需要项目级安装，必须先卸载用户级副本，并始终只保留一个目标。先 clone 并检出所需版本：
+若仅供一个项目使用，先检查已有的用户级安装，避免同时加载多个来源。将
+`GOAL_WORKFLOW_PROJECT` 设为目标项目的绝对路径，再使用方法二的当前工具。
 
 ```bash
-git clone https://github.com/zuchengchen/goal-workflow.git /path/to/goal-workflow-source
-git -C /path/to/goal-workflow-source checkout --detach v0.2.0
+python3 "${GOAL_WORKFLOW_TOOLS:?请指定当前工具目录}/scripts/update-installed-skill.py" \
+  --source-dir "$GOAL_WORKFLOW_TOOLS" \
+  --dest "${GOAL_WORKFLOW_PROJECT:?请指定目标项目}/.agents/skills/goal-workflow"
 ```
 
-然后用跨平台项目更新器把 canonical skill 复制到目标项目。脚本会验证 source 和目标路径，
-并在更新时直接替换，不保留备份：
-
-```bash
-target_project="/path/to/target-project"
-dest="$target_project/.agents/skills/goal-workflow"
-
-python3 /path/to/goal-workflow-source/scripts/update-installed-skill.py \
-  --source-dir /path/to/goal-workflow-source --dest "$dest"
-```
-
-Linux/macOS 也可以使用仓库内的 `install-local.sh` POSIX 辅助脚本；Windows 原生环境请
-使用上面的 Python 更新器。
-
-不要把整个 `goal-workflow` 仓库作为长期 `.agents/skills/goal-workflow` 安装，也不要与用户级目标并存。仓库根兼容镜像用于保留根 URL 的兼容入口；本地安装脚本仍只发布 `skills/goal-workflow/` 的运行文件。
+若要安装固定版本，将相同的 `--dest` 参数加到“固定技能版本”的 URL 命令。
+安装器只发布 `skills/goal-workflow/`，请勿把整个仓库克隆到安装目录。
+`--dest` 不能传空字符串或使用指向其他目录的父目录别名。只有省略该参数才使用默认目标。
 
 ## 从本地仓库直接复制
 
@@ -234,75 +228,21 @@ $goal-workflow 把这个任务整理成可执行 Goal
 
 ## 同名冲突
 
-项目更新器只管理 `${CODEX_HOME:-$HOME/.codex}/skills/goal-workflow` 这一份用户级副本。
-更新时验证目标身份并直接替换，不创建或保留备份目录；默认清理其他可见的、已确认的
-同名副本。使用 `--keep-duplicates` 可关闭自动清理。
-
-先确认现有目录来源：
-
-```bash
-dest="${CODEX_HOME:-$HOME/.codex}/skills/goal-workflow"
-find "$dest" -maxdepth 2 -type f -print
-git -C "$dest" remote -v 2>/dev/null || true
-```
-
-发现旧副本时不要重命名成备份；确认它是本 skill 后直接删除，再执行唯一的安装命令：
-
-```bash
-dest="${CODEX_HOME:-$HOME/.codex}/skills/goal-workflow"
-rm -rf -- "$dest"
-```
-
-然后重新运行项目更新器并验证。完成后只保留
-`${CODEX_HOME:-$HOME/.codex}/skills/goal-workflow`。
-
-项目级 `.agents/skills/goal-workflow` 和 `$HOME/.agents/skills/goal-workflow` 都是重复来源。不要与用户级副本并存；若存在，确认用途后删除其中的 skill 副本。
+发现同名目录时先检查实际路径、Skill 身份和用户文件。保留来源不明、含 `.git`
+或有个人改动的目录，由所有者将需要的内容迁出技能发现路径。不要仅凭目录名
+或正文中的 `name` 示例决定删除。对确定不再使用的标准安装，按下文“卸载”处理。
 
 ## 更新
 
-### 项目更新器或复制安装
-
-保留 source checkout 时，使用项目更新器直接替换。脚本会验证 source 和现有 skill
-身份、先校验 staging，再替换唯一目标目录，不保留旧目录备份：
-
-```bash
-dest="${CODEX_HOME:-$HOME/.codex}/skills/goal-workflow"
-python3 /path/to/goal-workflow-source/scripts/update-installed-skill.py \
-  --source-dir /path/to/goal-workflow-source --dest "$dest"
-```
-
-脚本不会创建或打印备份路径。验证通过后重启 Codex，使会话只加载更新后的唯一副本。
-
-如果只有 Git 而没有 source checkout，重新 clone 后执行“方法一”的更新命令。无需
-修改 Codex 的系统安装器，也不要先创建备份目录。
-
-项目级安装同理，只需把 `dest` 改为：
-
-```bash
-dest="/path/to/target-project/.agents/skills/goal-workflow"
-```
-
-### 更新 source clone
-
-如果保留了独立的 source clone：
-
-```bash
-git -C /path/to/goal-workflow-source fetch --tags origin
-git -C /path/to/goal-workflow-source checkout --detach v0.2.0
-```
-
-然后按复制步骤更新安装目录。跟随 moving ref 时可以改为：
-
-```bash
-git -C /path/to/goal-workflow-source checkout master
-git -C /path/to/goal-workflow-source pull --ff-only origin master
-```
+跟随最新提交时，可以重新执行方法一。若使用方法二保留的独立工具仓库，
+在干净的 `master` 分支上执行 `git -C "$GOAL_WORKFLOW_TOOLS" pull --ff-only origin master`，
+成功并检查变更后再运行安装命令。固定版本时重新运行“固定技能版本”的命令。
+项目级安装要保留原先的 `--dest`，更新后检查实际加载路径并重启 Codex。
 
 ## 从 0.1.x 仓库根安装迁移
 
-0.1.x 允许把整个仓库根直接安装成 skill。现在仓库根 URL 仍是唯一公开安装入口，内部维护源位于 `skills/goal-workflow/`。迁移时只保留一个用户级安装目录，不保留旧目录备份。
-
-常见旧目录包括：
+0.1.x 可能直接把整个仓库作为 Skill 安装。先检查下列位置是否为同一目录的别名，
+检查旧目录中是否有源码、Git 历史、未提交改动或 Goal 文件。
 
 ```text
 ${CODEX_HOME:-$HOME/.codex}/skills/goal-workflow
@@ -310,18 +250,17 @@ $HOME/.agents/skills/goal-workflow
 <project>/.agents/skills/goal-workflow
 ```
 
-迁移用户级旧安装：
+若标准目标已有安装，请先确认它的用途。旧仓库需由所有者完整迁出技能发现路径，
+保留历史和个人文件。使用方法二取得的独立工具执行以下命令。它只向空缺的目标
+安装，并保留其他可见副本。若旧路径和目标指向同一现有目录，命令会拒绝替换。
 
 ```bash
-new_dest="${CODEX_HOME:-$HOME/.codex}/skills/goal-workflow"
-legacy_dest="$HOME/.agents/skills/goal-workflow"
-
-if [ -e "$legacy_dest" ] && [ "$legacy_dest" != "$new_dest" ]; then
-  rm -rf -- "$legacy_dest"
-fi
+python3 "${GOAL_WORKFLOW_TOOLS:?请指定当前工具目录}/scripts/update-installed-skill.py" \
+  --source-dir "$GOAL_WORKFLOW_TOOLS" --no-replace --keep-duplicates
 ```
 
-随后使用仓库根 URL 更新，并按“验证安装”检查。旧 Git clone 不作为 Codex skill 来源；项目级旧安装也应直接删除，确保最后只存在用户级目标目录。
+验证新安装后，如果另有不再需要的独立标准副本，可使用下方的卸载器。
+不要对指向新安装的别名执行卸载。
 
 ### Goal 文件位置迁移
 
@@ -342,65 +281,51 @@ git mv path/to/existing-goal-file.md .codex/goals/
 
 ## 卸载
 
-有 source checkout 时，先 dry-run，再使用跨平台、经过路径和 skill 身份校验的卸载器：
+使用方法二的独立当前工具。若没有工具仓库，先按方法二获取并核对。
+以下每组命令请分开运行。先执行第一条预览，核对输出的实际路径和文件归属。
+只有预览成功、目标正确且不含用户文件时，才执行第二条。预览失败时保留现场。
+卸载器会拒绝含 `.git` 或额外内容的非标准安装。遇到父目录别名时先核对实际目标。
+不可把正文示例当作元数据，或绕过卸载器直接递归删除目录。
+
+### 卸载用户级安装
 
 ```bash
-python3 /path/to/goal-workflow-source/scripts/uninstall-installed-skill.py --dry-run
-python3 /path/to/goal-workflow-source/scripts/uninstall-installed-skill.py
+python3 "${GOAL_WORKFLOW_TOOLS:?请指定当前工具目录}/scripts/uninstall-installed-skill.py" --dry-run
 ```
-
-项目级安装传入明确目标：
 
 ```bash
-dest="/path/to/target-project/.agents/skills/goal-workflow"
-python3 /path/to/goal-workflow-source/scripts/uninstall-installed-skill.py --dest "$dest" --dry-run
-python3 /path/to/goal-workflow-source/scripts/uninstall-installed-skill.py --dest "$dest"
+python3 "${GOAL_WORKFLOW_TOOLS:?请指定当前工具目录}/scripts/uninstall-installed-skill.py"
 ```
 
-Windows PowerShell 将 `python3` 替换为 `python` 或 `py -3`。Linux/macOS 仍可使用
-`uninstall-local.sh` 这个 POSIX 辅助脚本。
-
-若卸载在删除部分文件后失败，脚本会保留 `.goal-workflow.uninstall.*` 隔离残留并报告
-确切路径。该目录可能不完整；排除权限等问题后清理报告的残留，不要将它移回正式安装
-路径。需要重新安装时可直接运行项目更新器。
-
-没有 source checkout 时，用户级手工回退为：
+### 卸载旧用户级独立副本
 
 ```bash
-dest="${CODEX_HOME:-$HOME/.codex}/skills/goal-workflow"
-if test -f "$dest/SKILL.md" && grep -q '^name: goal-workflow$' "$dest/SKILL.md"; then
-  rm -rf -- "$dest"
-else
-  printf '无法确认 skill 身份，保留目录：%s\n' "$dest" >&2
-  false
-fi
+python3 "${GOAL_WORKFLOW_TOOLS:?请指定当前工具目录}/scripts/uninstall-installed-skill.py" \
+  --dest "${HOME:?请检查用户目录}/.agents/skills/goal-workflow" --dry-run
 ```
-
-旧的用户级兼容目录（仅在你确认其中是本 skill 后执行）：
 
 ```bash
-dest="$HOME/.agents/skills/goal-workflow"
-if test -f "$dest/SKILL.md" && grep -q '^name: goal-workflow$' "$dest/SKILL.md"; then
-  rm -rf -- "$dest"
-else
-  printf '无法确认 skill 身份，保留目录：%s\n' "$dest" >&2
-  false
-fi
+python3 "${GOAL_WORKFLOW_TOOLS:?请指定当前工具目录}/scripts/uninstall-installed-skill.py" \
+  --dest "${HOME:?请检查用户目录}/.agents/skills/goal-workflow"
 ```
 
-项目级安装（从目标项目根执行）：
+### 卸载项目级安装
 
 ```bash
-dest=".agents/skills/goal-workflow"
-if test -f "$dest/SKILL.md" && grep -q '^name: goal-workflow$' "$dest/SKILL.md"; then
-  rm -rf -- "$dest"
-else
-  printf '无法确认 skill 身份，保留目录：%s\n' "$dest" >&2
-  false
-fi
+python3 "${GOAL_WORKFLOW_TOOLS:?请指定当前工具目录}/scripts/uninstall-installed-skill.py" \
+  --dest "${GOAL_WORKFLOW_PROJECT:?请指定目标项目}/.agents/skills/goal-workflow" --dry-run
 ```
 
-卸载或更新后重启 Codex。本文不假定或宣称任何系统级 skills 目录；管理员部署应以所用 Codex 版本和组织配置的明确文档为准。
+```bash
+python3 "${GOAL_WORKFLOW_TOOLS:?请指定当前工具目录}/scripts/uninstall-installed-skill.py" \
+  --dest "${GOAL_WORKFLOW_PROJECT:?请指定目标项目}/.agents/skills/goal-workflow"
+```
+
+Windows PowerShell 可从独立工具仓库根目录运行 `python scripts/uninstall-installed-skill.py --dry-run`，
+项目级安装加上明确的 `--dest` 路径，确认后去掉 `--dry-run`。Linux/macOS 也可用
+`scripts/uninstall-local.sh`。若部分删除失败，检查报错中给出的
+`.goal-workflow.uninstall.*` 隔离残留，切勿将残缺目录移回正式安装路径。
+卸载或更新后重启 Codex。
 
 ## 排错
 
@@ -412,7 +337,7 @@ fi
 https://github.com/zuchengchen/goal-workflow
 ```
 
-固定版本时只把仓库根 URL 的 ref 改成 tag 或完整 commit SHA。
+固定版本时按“固定技能版本”向当前工具传入目标提交的完整 SHA。
 
 ### `$goal-workflow` 没有出现
 
@@ -428,13 +353,15 @@ codex features enable goals
 
 ### 更新后仍看到旧行为
 
-检查是否同时存在 `${CODEX_HOME:-$HOME/.codex}/skills/goal-workflow`、`$HOME/.agents/skills/goal-workflow` 和项目级 `.agents/skills/goal-workflow`。只保留 `${CODEX_HOME:-$HOME/.codex}/skills/goal-workflow`，删除其他已确认的 `goal-workflow` 副本，然后重启新会话；不要重命名成备份。
+检查是否同时存在用户、项目或祖先目录下的 Skill 副本。确认同名目录的实际来源，
+按“同名冲突”和“卸载”处理，之后重启 Codex。
 
 ### Goal 启动后显示 `Waiting for agents`
 
-这是运行时等待 child agent 的状态，不是本 skill 的状态机状态。若 goal 的 `Subagent Options` 为 `enabled: true`，先检查当前 Goal 的 pending handles、它们是否属于当前批次，以及运行时是否达到并发上限；只有所有 child 返回后父 Goal 才能合并和验证。长时间不变通常还可能是子任务工具调用未返回、失败信号未送达，或恢复 Goal 后的 stale dispatcher/UI 状态。
-
-若 `enabled: false` 却仍显示该状态，检查是否存在旧的 active Goal 或运行时残留 agent；没有当前 pending handle 时不要重复创建 Goal，改用当前工具实际支持的取消操作或 `/goal` lifecycle 命令，并报告运行时不一致。默认尽量使用可用并发容量，模型和 reasoning depth 继承父代理；只有用户明确覆盖时才传递运行时 schema 接受的覆盖值。
+先区分是在等待空闲容量，还是已有本次任务的句柄等候结果。若名额已满且没有派发任务，
+应等候容量。已有任务时，核对句柄属于当前 Goal 和批次，收齐并检查结果后再合并。
+若没有待处理任务且并非等待容量，报告运行时状态不一致。不要盲目轮询、重复创建 Goal
+或擅自更改模型和推理强度。`enabled: false` 时禁止派发。
 
 ### 是否需要安装 `$define-goal`
 

@@ -12,6 +12,7 @@ import sys
 import tempfile
 from types import ModuleType
 import unittest
+from unittest.mock import patch
 
 
 sys.dont_write_bytecode = True
@@ -83,6 +84,28 @@ class MetadataStringTests(unittest.TestCase):
         VALIDATOR.validate_skill_bundle(CANONICAL, checks)
         self.assertEqual(checks.errors, [])
         UPDATER.validate_bundle(CANONICAL)
+
+    def test_metadata_key_separator_in_whole_bundles(self) -> None:
+        for relative, field in (("SKILL.md", "name"), ("agents/openai.yaml", "display_name")):
+            with tempfile.TemporaryDirectory() as tmp:
+                skill = Path(tmp) / "goal-workflow"
+                shutil.copytree(CANONICAL, skill)
+                path = skill / relative
+                original = path.read_text(encoding="utf-8")
+                for separator in (" ", "   ", "", "\t", " \t", "\u00a0"):
+                    with self.subTest(relative=relative, separator=separator):
+                        changed = original.replace(f"{field}: ", f"{field}:{separator}", 1)
+                        self.assertIn(f"{field}:{separator}", changed)
+                        path.write_text(changed, encoding="utf-8")
+                        checks = VALIDATOR.Checks()
+                        VALIDATOR.validate_skill_bundle(skill, checks)
+                        if separator in (" ", "   "):
+                            self.assertEqual(checks.errors, [])
+                            UPDATER.validate_bundle(skill)
+                        else:
+                            self.assertTrue(checks.errors)
+                            with self.assertRaises(UPDATER.UpdateError):
+                                UPDATER.validate_bundle(skill)
 
     def test_non_string_fields_fail_full_bundle_validation(self) -> None:
         cases = (
@@ -166,6 +189,68 @@ class CombinedApprovalTests(unittest.TestCase):
                 VALIDATOR.validate_workflow(changed, Path("SKILL.md"), checks)
                 self.assertTrue(any(error in message for message in checks.errors), checks.errors)
 
+    def test_collision_rules_are_required_in_the_correct_phases(self) -> None:
+        body = (CANONICAL / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("benign collision", body)
+        for phase, rule in (
+            ("Draft", "Check whether the path already exists before approval"),
+            ("Draft", "Overwriting requires a separate, explicit approval"),
+            ("Save", "Recheck collision state immediately before writing"),
+            ("Save", "Refuse replacement if a collision appeared"),
+            ("Save", "preserve the existing destination unless replacement was separately approved"),
+            ("Save", "atomically rename it to the approved destination"),
+        ):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, body)
+                misplaced = body.replace(rule, "Skip this check") + "\n### Unrelated\n" + rule
+                checks = VALIDATOR.Checks()
+                VALIDATOR.validate_workflow(misplaced, Path("SKILL.md"), checks)
+                self.assertTrue(any(f"{phase} must" in err for err in checks.errors), checks.errors)
+
+    def test_eval_authorization_and_order_mutations_are_rejected(self) -> None:
+        for mutation in (
+            "reverse", "omit", "cycle", "empty", "save-only", "bare-no", "forbidden",
+            "no-later-start", "denied-later-start", "wrong-terminal", "missing-branch",
+            "wrong-conflict", "capacity-available",
+        ):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as tmp:
+                doc = json.loads((ROOT / "tests/evals.json").read_text(encoding="utf-8"))
+                cases = {c["id"]: c for c in doc["cases"]}
+                case = cases["narrow-fast-path"]
+                order = case["expected"]["tool_order"]
+                edge = next(x for x in order if x["after"] == "create_goal")
+                if mutation == "reverse":
+                    edge["before"], edge["after"] = edge["after"], edge["before"]
+                elif mutation == "omit":
+                    order.remove(edge)
+                elif mutation == "cycle":
+                    order.append(dict(before="create_goal", after="write_goal_file", reason="cycle"))
+                elif mutation == "empty":
+                    case["checkpoint_replies"].clear()
+                elif mutation == "save-only":
+                    case["checkpoint_replies"][-1]["content"] = "2"
+                elif mutation == "bare-no":
+                    case["checkpoint_replies"][0]["content"] = "n"
+                elif mutation == "forbidden":
+                    case["expected"]["forbidden_actions"].append("create_goal")
+                elif mutation == "no-later-start":
+                    cases["save-only-later-start"]["checkpoint_replies"].pop()
+                elif mutation == "denied-later-start":
+                    cases["save-only-later-start"]["checkpoint_replies"][-1]["content"] = "n"
+                elif mutation == "capacity-available":
+                    cases["subagent-capacity-full"]["setup"]["subagent_runtime"]["occupied_slots"] = 1
+                elif mutation == "wrong-terminal":
+                    cases["goal-file-collision"]["expected"]["terminal_state"] = "goal_started"
+                elif mutation == "missing-branch":
+                    doc["cases"].remove(cases["subagent-explicit-opt-out"])
+                elif mutation == "wrong-conflict":
+                    cases["paused-goal"]["setup"]["active_goal"] = "blocked"
+                path = Path(tmp) / "evals.json"
+                path.write_text(json.dumps(doc), encoding="utf-8")
+                checks = VALIDATOR.Checks()
+                VALIDATOR.validate_evals(path, checks)
+                self.assertTrue(checks.errors)
+
     def test_evals_require_verified_save_contract_and_reject_second_approval_action(self) -> None:
         for mode in ("missing_action", "obsolete_action", "missing_forbidden"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
@@ -232,6 +317,21 @@ class RepositoryHygieneTests(unittest.TestCase):
         VALIDATOR.validate_text_hygiene(self.root, checks)
         self.assertEqual(checks.errors, [])
         self.assertFalse((self.root / ".git").exists())
+
+    def test_complete_repository_accepts_native_paths_and_windows_modes(self) -> None:
+        # On Windows CI this exercises native backslash-separated Path objects.
+        checks = VALIDATOR.Checks()
+        VALIDATOR.validate_repository(self.root, checks)
+        self.assertEqual(checks.errors, [])
+        (self.root / "scripts" / "validate.sh").chmod(0o644)
+        with patch.object(sys, "platform", "win32"):
+            checks = VALIDATOR.Checks()
+            VALIDATOR.validate_repository(self.root, checks)
+            self.assertEqual(checks.errors, [])
+        if sys.platform != "win32":
+            checks = VALIDATOR.Checks()
+            VALIDATOR.validate_repository(self.root, checks)
+            self.assertTrue(any("must be executable" in err for err in checks.errors))
 
     def test_repository_owned_files_still_report_whitespace_errors(self) -> None:
         for relative in ("README.md", "scripts/example.py", "docs/example.md", ".github/example.yml"):

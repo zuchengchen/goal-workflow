@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 import ctypes
 import importlib.util
@@ -14,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -100,7 +102,7 @@ class UpdaterSafetyTests(unittest.TestCase):
                 raise
             self.skipTest(f"directory symlinks are unavailable: {exc}")
 
-    def update(self, candidates: list[Path], *options: str) -> int:
+    def update(self, candidates: list[Path], *options: str, source: Path = ROOT) -> str:
         # Keep deletion tests entirely inside this fixture even if the caller
         # has installations in HOME, the repository, or temporary ancestors.
         output = StringIO()
@@ -110,10 +112,159 @@ class UpdaterSafetyTests(unittest.TestCase):
             redirect_stderr(output),
         ):
             result = UPDATER.main(
-                ["--source-dir", str(ROOT), "--dest", str(self.destination), *options]
+                ["--source-dir", str(source), "--dest", str(self.destination), *options]
             )
         self.assertEqual(result, 0, output.getvalue())
-        return result
+        return output.getvalue()
+
+    def test_source_checkout_and_its_canonical_bundle_are_never_pruned(self) -> None:
+        checkout = self.root / ".agents" / "skills" / "goal-workflow"
+        shutil.copytree(CANONICAL, checkout)
+        canonical = checkout / "skills" / "goal-workflow"
+        shutil.copytree(CANONICAL, canonical)
+        (checkout / "uncommitted.md").write_text("local draft", encoding="utf-8")
+        before = snapshot(checkout)
+        output = self.update([checkout, canonical], "--prune-duplicates", source=checkout)
+        self.assertIn(str(checkout), output)
+        self.assertIn(str(canonical), output)
+        self.assertEqual(snapshot(checkout), before)
+        self.assert_installed()
+
+    def test_parent_alias_to_source_is_preserved(self) -> None:
+        checkout = self.root / "repo"
+        canonical = checkout / "skills" / "goal-workflow"
+        shutil.copytree(CANONICAL, canonical)
+        alias = self.root / ".agents" / "skills"
+        self.directory_link(alias, canonical.parent)
+        output = self.update([alias / "goal-workflow"], source=checkout)
+        self.assertIn("alias", output)
+        self.assertEqual(snapshot(canonical), snapshot(CANONICAL))
+        self.assert_installed()
+
+    def test_explicit_target_cannot_replace_source_or_uninstall_through_parent_alias(self) -> None:
+        checkout = self.root / "source"
+        canonical = checkout / "skills" / "goal-workflow"
+        shutil.copytree(CANONICAL, canonical)
+        with redirect_stderr(StringIO()) as error:
+            self.assertEqual(UPDATER.main([
+                "--source-dir", str(checkout), "--dest", str(canonical), "--keep-duplicates",
+            ]), 1)
+        self.assertIn("overlap", error.getvalue())
+        alias = self.root / ".agents" / "skills"
+        self.directory_link(alias, canonical.parent)
+        with redirect_stderr(StringIO()) as error:
+            self.assertEqual(UNINSTALLER.main(["--dest", str(alias / canonical.name)]), 1)
+        self.assertIn("alias", error.getvalue())
+        self.assertEqual(snapshot(canonical), snapshot(CANONICAL))
+
+    def test_keep_ambiguous_or_busy_candidates(self) -> None:
+        duplicate = self.root / "project" / "skills" / "goal-workflow"
+        shutil.copytree(CANONICAL, duplicate)
+        with UPDATER.UpdateLock(duplicate.parent):
+            output = self.update([duplicate])
+            self.assertIn("in progress", output)
+            self.assertEqual(snapshot(duplicate), snapshot(CANONICAL))
+        for name in ("personal.md", ".git", "agents/notes"):
+            with self.subTest(name=name):
+                extra = duplicate / name
+                extra.write_text("user data", encoding="utf-8")
+                before = snapshot(duplicate)
+                self.assertIn(str(duplicate), self.update([duplicate]))
+                self.assertEqual(snapshot(duplicate), before)
+                extra.unlink()
+        self.update([duplicate], "--prune-duplicates")
+        self.assertFalse(duplicate.exists())
+
+    def test_replaced_candidate_is_not_pruned(self) -> None:
+        duplicate = self.root / "other" / "skills" / "goal-workflow"
+        shutil.copytree(CANONICAL, duplicate)
+        install = UPDATER.install_bundle
+
+        def refresh(source: Path, destination: Path) -> None:
+            install(source, destination)
+            with UPDATER.UpdateLock(duplicate.parent):
+                install(source, duplicate)
+
+        with patch.object(UPDATER, "install_bundle", side_effect=refresh):
+            self.assertIn("changed during update", self.update([duplicate]))
+        self.assertEqual(snapshot(duplicate), snapshot(CANONICAL))
+
+    def test_concurrent_updates_cannot_prune_each_other(self) -> None:
+        other = self.root / "other" / "skills" / "goal-workflow"
+        shutil.copytree(CANONICAL, other)
+        paths = [self.destination, other]
+        barrier = threading.Barrier(2, timeout=10)
+        install = UPDATER.install_bundle
+
+        def synchronized_install(source: Path, destination: Path) -> None:
+            barrier.wait()  # Both have already inventoried their duplicates.
+            install(source, destination)
+            barrier.wait()  # Neither may prune before both have published.
+
+        def update(dest: Path) -> int:
+            return UPDATER.main(["--source-dir", str(ROOT), "--dest", str(dest)])
+
+        with (
+            patch.object(UPDATER, "candidate_duplicate_paths", return_value=paths),
+            patch.object(UPDATER, "install_bundle", side_effect=synchronized_install),
+            redirect_stdout(StringIO()),
+            redirect_stderr(StringIO()) as warnings,
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            self.assertEqual(list(pool.map(update, paths)), [0, 0])
+        for dest in paths:
+            self.assertEqual(snapshot(dest), snapshot(CANONICAL))
+            self.assertIn(f"Keeping possible duplicate {dest}:", warnings.getvalue())
+
+    def test_empty_destination_never_uses_default_installation(self) -> None:
+        scripts = ROOT / "scripts"
+        commands = [
+            [sys.executable, str(UPDATER_PATH), "--source-dir", str(ROOT), "--keep-duplicates"],
+            [sys.executable, str(scripts / "uninstall-installed-skill.py")],
+        ]
+        if sys.platform != "win32":
+            commands.extend([
+                ["bash", str(scripts / "install-local.sh"), "--replace"],
+                ["bash", str(scripts / "uninstall-local.sh")],
+            ])
+        env = dict(os.environ, CODEX_HOME=str(self.destination.parents[1]))
+        original = self.destination.stat()
+        for command in commands:
+            with self.subTest(command=command):
+                result = subprocess.run(
+                    [*command, "--dest", ""], cwd=self.root, env=env,
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("--dest", result.stderr)
+                self.assert_installed()
+                self.assertTrue(os.path.samestat(original, self.destination.stat()))
+                self.assertFalse(UPDATER.UpdateLock(self.destination.parent).guard_path.exists())
+
+    def test_unknown_staging_residue_is_preserved_even_when_uninstall_fails(self) -> None:
+        missing = self.root / "empty" / "skills" / "goal-workflow"
+        stage = missing.parent / ".goal-workflow.install.manual"
+        stage.mkdir(parents=True)
+        payload = stage / "user-file"
+        payload.write_text("keep", encoding="utf-8")
+        for marker in (None, "wrong", stage.name):
+            with self.subTest(marker=marker), redirect_stderr(StringIO()) as error:
+                if marker is not None:
+                    (stage / UPDATER.STAGE_MARKER).write_text(marker, encoding="utf-8")
+                self.assertEqual(UNINSTALLER.main(["--dest", str(missing)]), 1)
+                self.assertIn("unrecognized staging", error.getvalue())
+                self.assertEqual(payload.read_text(encoding="utf-8"), "keep")
+
+    def test_reject_empty_skill_before_replacing_installation(self) -> None:
+        source = self.root / "source"
+        bundle = source / "skills" / "goal-workflow"
+        shutil.copytree(CANONICAL, bundle)
+        md = bundle / "SKILL.md"
+        header = md.read_text(encoding="utf-8").split("\n---\n")[0]
+        md.write_text(header + "\n---\n  \n", encoding="utf-8")
+        with self.assertRaisesRegex(UPDATER.UpdateError, "skill instructions"):
+            UPDATER.install_bundle(source, self.destination)
+        self.assert_installed()
 
     def test_default_update_removes_a_distinct_duplicate(self) -> None:
         duplicate = self.root / "project" / ".agents" / "skills" / "goal-workflow"
@@ -397,17 +548,16 @@ class UpdaterSafetyTests(unittest.TestCase):
                 if not self.destination.exists():
                     shutil.copytree(CANONICAL, self.destination)
                 replacement = self.destination.parent / ".goal-workflow.replace.live"
-                staging = self.destination.parent / ".goal-workflow.install.live"
                 with UPDATER.UpdateLock(self.destination.parent):
                     self.destination.rename(replacement)
-                    staging.mkdir()
-                    (staging / "live-marker").touch()
+                    staging = UPDATER.create_stage(self.destination.parent)
+                    marker = staging / UPDATER.STAGE_MARKER
                     process = self.track_process(
                         ["bash", str(ROOT / "scripts" / script), "--dest", str(self.destination), *options]
                     )
                     with self.assertRaises(subprocess.TimeoutExpired):
                         process.communicate(timeout=0.3)
-                    self.assertTrue((staging / "live-marker").exists())
+                    self.assertTrue(marker.exists())
                     self.assertTrue((replacement / "SKILL.md").exists())
                 stdout, stderr = process.communicate(timeout=10)
                 self.assertEqual(process.returncode, 0, stdout + stderr)

@@ -49,7 +49,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise updater.UpdateError(
                     f"uninstall target is not an existing directory: {destination}"
                 )
-            updater.validate_bundle(destination, identity_only=True)
+            updater.validate_bundle(destination)
             if args.dry_run:
                 for message in recovery_messages:
                     print(message)

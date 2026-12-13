@@ -10,7 +10,7 @@ $goal-workflow 重构这个项目的认证模块
 
 ## 安装和更新
 
-统一使用仓库根 URL，让 Codex 只注册一个 `goal-workflow` skill：
+安装时使用仓库根 URL。
 
 ```text
 安装 skill https://github.com/zuchengchen/goal-workflow
@@ -27,26 +27,32 @@ $goal-workflow 重构这个项目的认证模块
 `skill-installer`。当前系统安装器对 GitHub 根 URL 的参数要求和已有目录更新策略
 可能不同；本仓库用自己的 `scripts/update-installed-skill.py` 处理这两种请求。
 
-在 shell 中执行项目更新器的最小流程如下。它只替换
-`${CODEX_HOME:-$HOME/.codex}/skills/goal-workflow`，不保留备份。更新器默认只删除已
-确认是本 skill 的其他可见副本；需要保守模式时使用 `--keep-duplicates`：
+下面的 Bash 示例安装最新版本，更新时直接替换目标目录，不保留备份。默认自动清理
+可锁定且没有额外文件的独立副本。源码、父目录别名、无法锁定或确认的候选会
+保留并提示。传入 `--keep-duplicates` 可禁用清理。旧安装含源码或个人文件时，
+先按 [迁移说明](INSTALL.md#从-01x-仓库根安装迁移) 整理。
 
 ```bash
-tmp_dir="$(mktemp -d)"
-trap 'rm -rf -- "$tmp_dir"' EXIT
-git clone --depth 1 https://github.com/zuchengchen/goal-workflow "$tmp_dir/goal-workflow"
-python3 "$tmp_dir/goal-workflow/scripts/update-installed-skill.py" \
-  --source-dir "$tmp_dir/goal-workflow"
+(
+  set -euo pipefail
+  tmp_dir="$(mktemp -d)"
+  trap 'rm -rf -- "$tmp_dir"' EXIT
+  git clone --depth 1 https://github.com/zuchengchen/goal-workflow "$tmp_dir/goal-workflow"
+  python3 "$tmp_dir/goal-workflow/scripts/update-installed-skill.py" \
+    --source-dir "$tmp_dir/goal-workflow"
+)
 ```
 
-Windows 原生环境使用 PowerShell 和 Python 3.10+，不需要 Bash：
+Windows 原生环境使用 PowerShell 和 Python 3.10+，不需要 Bash。
 
 ```powershell
 $source_dir = Join-Path $env:TEMP ("goal-workflow-" + [guid]::NewGuid())
 git clone --depth 1 https://github.com/zuchengchen/goal-workflow $source_dir
+if ($LASTEXITCODE -ne 0) { throw "克隆失败" }
 try {
     python (Join-Path $source_dir "scripts/update-installed-skill.py") `
         --source-dir $source_dir
+    if ($LASTEXITCODE -ne 0) { throw "安装或更新失败" }
 } finally {
     Remove-Item -Recurse -Force $source_dir
 }
@@ -54,12 +60,11 @@ try {
 
 唯一推荐的用户级目标是 `${CODEX_HOME:-$HOME/.codex}/skills/goal-workflow`（Windows 对应
 `%USERPROFILE%\.codex\skills\goal-workflow`）；更新完成后
-重启 Codex，使会话重新加载唯一副本。完整的固定版本、重复副本和迁移步骤见
-[INSTALL.md](INSTALL.md)。
+查看保留副本的提示，确认来源，再重启 Codex。详细步骤见 [INSTALL.md](INSTALL.md)。
 
-生产部署可用完整 commit SHA，并传入 `--require-immutable-ref`，避免意外跟随 moving
-branch。更新器本身不执行下载仓库中的脚本，且具备下载与解压大小限制、有限重试、
-所有安装入口共用的并发锁和中断恢复。
+固定版本时保留当前可信更新器，通过 `--url`、`--ref` 和 `--require-immutable-ref`
+指定目标的完整 commit SHA。旧版本可能没有更新器。更新器下载的版本仅提供技能内容，
+下载和解压有大小限制，安装入口共用并发锁和中断恢复机制。
 
 当前 source 版本为 `0.2.0`。手动 clone、项目级复制、验证、卸载、重复副本清理和迁移步骤统一见 [INSTALL.md](INSTALL.md)。
 
@@ -74,16 +79,20 @@ branch。更新器本身不执行下载仓库中的脚本，且具备下载与�
 - 用户可明确关闭 subagent、降低并发上限，或指定运行时支持的模型与推理强度；默认值随完整草案一起审阅，不再单独询问。缺少覆盖参数不影响继承；无法派发、汇总或继承时说明限制，并默认在草案中记录串行回退。
 - 父 Goal 负责共享文件、合并和最终验证；subagent 只处理有明确边界的独立批次，不能创建重复 Goal 或修改共享状态。
 - 起草后一次确认“保存并启动”或“仅保存”；保存并读回校验成功后，按已选意图继续，不再重复询问启动。
-- 保存失败或读回不一致时不启动；内容或路径改变后重新确认。选择“仅保存”时停在已保存状态，直到用户明确要求启动。
+- 保存失败或读回不一致时不启动。重试先核对已有文件，发现外部修改时保留原件。内容或路径改变后重新确认。选择“仅保存”时停在已保存状态，直到用户明确要求启动。
 - 默认将 goal 文件保存到项目根的 `.codex/goals/`；无法确定项目根时使用当前工作目录下的 `.codex/goals/`。
 
 是否提交 `.codex/goals/` 由项目决定：个人 goal 通常应加入 `.gitignore`，团队共享的 goal 可以显式纳入版本控制。
 
 ## `Waiting for agents` 的含义
 
-这不是 `goal-workflow` 的工作流状态，而是 Goal 运行时的等待提示。通常表示父 Goal 已派发一个或多个 subagent，正在等待仍处于 queued/running 状态的 child handle；也可能是运行时并发上限、子任务工具调用未返回、失败信号未送达，或恢复旧 Goal 后留下的 stale dispatcher/UI 状态。启用 subagent 后，父 Goal 必须检查当前 handle 属于本次 Goal 和批次，等所有结果返回后再合并，不能用轮询或重复创建 Goal 来掩盖等待。
+这是运行时的等待提示。所有名额被占用而尚未派发任务时，父代理等待可用容量。
+已经派发任务时，父代理核对本次 Goal 和批次的任务与句柄，收齐有效结果后再合并。
+等待过久时，检查排队、工具调用、子任务失败和恢复会话后的过期状态。
 
-如果保存的 `Subagent Options` 是 `enabled: false`，本 skill 不会派发 agent。此时仍出现 `Waiting for agents`，应先检查当前 Goal 状态和运行时 agent 状态；没有当前 pending handle 时，应报告运行时不一致，并只使用实际暴露的取消或 `/goal` 生命周期命令。skill 不会假设一个并不存在的 dispatch/join 工具，也不会悄悄换用另一个模型或推理深度。
+若没有本次待处理的任务，也没有等待容量的依据，应报告运行时状态不一致。
+`enabled: false` 时禁止派发。只使用运行时确实支持的状态和生命周期操作，
+不要通过反复轮询、重复创建 Goal 或切换模型来消除等待。
 
 ## 要求
 
